@@ -3,16 +3,33 @@ import ComposableArchitecture
 import SwiftUI
 
 @Reducer public struct SettingsFeature {
+    @Reducer
+    public enum Path {
+        case serverConfig(LANraragiConfigFeature)
+        case upload(UploadFeature)
+        case translation(TranslationConfigFeature)
+        case support(SupportFeature)
+        case log(LogFeature)
+    }
+
     @ObservableState
     public struct State: Equatable {
+        var path = StackState<Path.State>()
         var read = ReadSettingsFeature.State()
         var view = ViewSettingsFeature.State()
         var database = DatabaseSettingsFeature.State()
     }
     public enum Action {
+        case path(StackActionOf<Path>)
         case read(ReadSettingsFeature.Action)
         case view(ViewSettingsFeature.Action)
         case database(DatabaseSettingsFeature.Action)
+
+        case serverConfigTapped
+        case uploadTapped
+        case translationTapped
+        case supportTapped
+        case logTapped
     }
 
     public var body: some ReducerOf<Self> {
@@ -27,8 +44,33 @@ import SwiftUI
         Scope(\.database, action: \.database) {
             DatabaseSettingsFeature()
         }
+
+        Reduce { state, action in
+            switch action {
+            case .serverConfigTapped:
+                state.path.append(.serverConfig(LANraragiConfigFeature.State()))
+                return .none
+            case .uploadTapped:
+                state.path.append(.upload(UploadFeature.State()))
+                return .none
+            case .translationTapped:
+                state.path.append(.translation(TranslationConfigFeature.State()))
+                return .none
+            case .supportTapped:
+                state.path.append(.support(SupportFeature.State()))
+                return .none
+            case .logTapped:
+                state.path.append(.log(LogFeature.State()))
+                return .none
+            case .path, .read, .view, .database:
+                return .none
+            }
+        }
+        .forEach(\.path, action: \.path)
     }
 }
+
+extension SettingsFeature.Path.State: Equatable {}
 
 struct SettingsView: View {
     @Bindable var store: StoreOf<SettingsFeature>
@@ -41,7 +83,10 @@ struct SettingsView: View {
                 ReadSettings(store: self.store.scope(\.read, action: \.read))
             }
             Section(header: Text("settings.host")) {
-                ServerSettings()
+                ServerSettings(
+                    onConfigTap: { store.send(.serverConfigTapped) },
+                    onUploadTap: { store.send(.uploadTapped) }
+                )
             }
             Section(header: Text("settings.view")) {
                 ViewSettings(store: self.store.scope(\.view, action: \.view))
@@ -49,26 +94,34 @@ struct SettingsView: View {
             Section(
                 header: Text("settings.advanced"),
             ) {
-                AdvancedSettings()
+                AdvancedSettings(
+                    onTranslationTap: { store.send(.translationTapped) }
+                )
             }
             Section(header: Text("settings.database")) {
                 DatabaseSettings(store: self.store.scope(\.database, action: \.database))
             }
             Section(header: Text("settings.support")) {
-                SupportSettings()
+                SupportSettings(
+                    onSupportTap: { store.send(.supportTapped) },
+                    onLogTap: { store.send(.logTapped) }
+                )
             }
         }
     }
 }
 
-class UISettingsViewController: UIViewController {
-    private let store: StoreOf<SettingsFeature>
-    private let navigationHelper: NavigationHelper
+final class SettingsHostingController<Content: View>: UIViewController {
+    private let rootView: Content
+    private let hidesTabBar: Bool
 
-    init(store: StoreOf<SettingsFeature>, navigationHelper: NavigationHelper) {
-        self.store = store
-        self.navigationHelper = navigationHelper
+    init(rootView: Content, title: String? = nil, hidesTabBar: Bool = true) {
+        self.rootView = rootView
+        self.hidesTabBar = hidesTabBar
         super.init(nibName: nil, bundle: nil)
+        if let title {
+            navigationItem.title = title
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -78,11 +131,7 @@ class UISettingsViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        let hostingController = UIHostingController(
-            rootView: SettingsView(store: store)
-                .environment(navigationHelper)
-        )
-
+        let hostingController = UIHostingController(rootView: rootView)
         add(hostingController)
         NSLayoutConstraint.activate([
             hostingController.view.topAnchor.constraint(equalTo: view.topAnchor),
@@ -95,9 +144,44 @@ class UISettingsViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         if #available(iOS 18.0, *) {
-            tabBarController?.setTabBarHidden(false, animated: false)
+            tabBarController?.setTabBarHidden(hidesTabBar, animated: false)
         } else {
-            tabBarController?.tabBar.isHidden = false
+            tabBarController?.tabBar.isHidden = hidesTabBar
         }
     }
+}
+
+@MainActor
+func makeSettingsNavigationController(store: StoreOf<SettingsFeature>) -> NavigationStackController {
+    @UIBindable var store = store
+    return NavigationStackController(
+        path: $store.scope(\.path, action: \.path),
+        root: {
+            SettingsHostingController(
+                rootView: SettingsView(store: store),
+                title: String(localized: "settings"),
+                hidesTabBar: false
+            )
+        },
+        destination: { store in
+            switch store.case {
+            case let .serverConfig(store):
+                SettingsHostingController(rootView: LANraragiConfigView(store: store))
+            case let .upload(store):
+                SettingsHostingController(
+                    rootView: UploadView(store: store),
+                    title: String(localized: "settings.host.upload")
+                )
+            case let .translation(store):
+                SettingsHostingController(rootView: TranslationConfigView(store: store))
+            case let .support(store):
+                SettingsHostingController(
+                    rootView: SupportView(store: store),
+                    title: String(localized: "settings.support")
+                )
+            case let .log(store):
+                SettingsHostingController(rootView: LogView(store: store))
+            }
+        }
+    )
 }

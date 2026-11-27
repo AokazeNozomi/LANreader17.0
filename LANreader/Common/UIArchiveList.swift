@@ -86,14 +86,11 @@ import Logging
         case createTankoubon(String)
         case createTankoubonSucceeded
         case createTankoubonFailed(String)
-        case setFilter(SearchFilter)
-        case resetArchives
         case reloadFromFirstPage
         case load
         case populateArchives([ArchiveItem], Int, Bool)
         case refreshThumbnail(String)
         case appendArchives(String)
-        case removeArchive(String)
         case cacheArchive(String)
         case cacheSelected
         case toggleSelectionMode
@@ -101,7 +98,6 @@ import Logging
         case cacheArchiveFailed(String, String)
         case setErrorMessage(String)
         case setSuccessMessage(String)
-        case cancelSearch
         case addSelect(String)
         case removeSelect(String)
         case refreshDisplayArchives
@@ -115,6 +111,7 @@ import Logging
         case deleteFinished(Set<String>, Bool)
         case confirmRemoveFromCategory
         case removeFromCategoryFinished(String, Set<String>, Bool)
+        case openReader(archiveId: String, fromStart: Bool)
     }
 
     @Dependency(\.lanraragiService) var service
@@ -147,16 +144,6 @@ import Logging
                 state.batchCachingArchiveIds.formUnion(state.cachingArchiveIds.subtracting(previous))
                 state.selected.formIntersection(state.batchCachingArchiveIds)
                 return .merge(effects)
-            case let .setFilter(filter):
-                if state.filter != filter {
-                    state.selected.removeAll()
-                    state.preserveSelectionOnNextPopulate = false
-                }
-                state.filter = filter
-                return .none
-            case .resetArchives:
-                resetArchives(state: &state)
-                return .none
             case .reloadFromFirstPage:
                 resetArchives(state: &state)
                 guard state.canLoadArchives else {
@@ -173,8 +160,8 @@ import Logging
                     return .none
                 }
                 // A reload keeps the page the user is on, so pull-to-refresh reloads what is on
-                // screen. Every path that means "start over" sends `resetArchives` first, which
-                // is what puts the pager back on the first page.
+                // screen. Every path that means "start over" sends `reloadFromFirstPage` instead,
+                // which is what puts the pager back on the first page.
                 let page = state.paginationActive
                     ? PaginationPositioning.clampedPage(state.currentPage, pageCount: state.pageCount)
                     : 0
@@ -196,14 +183,6 @@ import Logging
                     append: true,
                     cancellationID: state.searchCancellationID
                 )
-            case let .removeArchive(id):
-                state.selected.remove(id)
-                state.archivesToDisplay.remove(id: id)
-                state.archives.remove(id: id)
-                state.$archiveItems.withLock {
-                    _ = $0.remove(id: id)
-                }
-                return reloadPageAfterRemoval(state: &state, removedCount: 1)
             case let .populateArchives(archives, total, append):
                 archives.forEach { item in
                     state.$archiveItems.withLock {
@@ -294,14 +273,6 @@ import Logging
                 state.successMessage = message
                 return .none
             case .grid:
-                return .none
-            case .cancelSearch:
-                state.pendingPage = nil
-                state.preserveSelectionOnNextPopulate = false
-                if state.loading {
-                    state.loading = false
-                    return .cancel(id: state.searchCancellationID)
-                }
                 return .none
             case let .addSelect(id):
                 guard !state.loading, state.selectMode == .active,
@@ -581,6 +552,8 @@ import Logging
                 state.batchActionInProgress = false
                 state.errorMessage = message
                 return .none
+            case .openReader:
+                return .none
             }
         }
         .forEach(\.archivesToDisplay, action: \.grid) {
@@ -839,7 +812,6 @@ class UIArchiveListViewController: UIViewController {
     private var lastObservedLanraragiUrl: String?
     private var lastObservedSearchSort: String?
     private var lastObservedSearchSortOrder: String?
-    private var lastObservedFilter: SearchFilter?
     private var lastObservedPaginateArchiveList: Bool?
     private let paginationBar = PaginationBar()
     private lazy var readFilterEmptyView: UIContentUnavailableView = {
@@ -1185,7 +1157,6 @@ class UIArchiveListViewController: UIViewController {
         lastObservedLanraragiUrl = store.lanraragiUrl
         lastObservedSearchSort = store.searchSort
         lastObservedSearchSortOrder = store.searchSortOrder
-        lastObservedFilter = store.filter
 
         observe { [weak self] in
             self?.setupToolbar()
@@ -1287,7 +1258,12 @@ class UIArchiveListViewController: UIViewController {
 
         observe { [weak self] in
             guard let self else { return }
-            if !store.loading {
+            if store.loading {
+                if store.archives.isEmpty, view.window != nil,
+                   !refreshControl.isRefreshing, !store.batchActionInProgress {
+                    beginRefreshingAtTop()
+                }
+            } else {
                 refreshControl.endRefreshing()
             }
         }
@@ -1334,17 +1310,6 @@ class UIArchiveListViewController: UIViewController {
 
             // The two modes hold different slices of the result set, so reload from the top.
             guard let previous, previous != paginate else { return }
-            reloadFromFirstPage()
-        }
-
-        observe { [weak self] in
-            guard let self else { return }
-            let filter = store.filter
-            let previousFilter = lastObservedFilter
-            defer { lastObservedFilter = filter }
-
-            guard filter.filter?.isEmpty == false else { return }
-            guard previousFilter?.filter != filter.filter else { return }
             reloadFromFirstPage()
         }
 
@@ -1596,19 +1561,7 @@ extension UIArchiveListViewController: UICollectionViewDelegate {
     }
 
     private func openReader(for itemStore: StoreOf<GridFeature>, fromStart: Bool = false) {
-        let allArchives = dataSource.snapshot().itemIdentifiers(inSection: .main).map { $0.$archive }
-        let readerStore = Store(
-            initialState: ArchiveReaderFeature.State.init(
-                currentArchiveId: itemStore.archive.id,
-                allArchives: allArchives,
-                fromStart: fromStart
-            )
-        ) {
-            ArchiveReaderFeature()
-        }
-        let readerController = UIArchiveReaderController(store: readerStore)
-        navigationController?.pushViewController(
-            readerController, animated: true)
+        store.send(.openReader(archiveId: itemStore.archive.id, fromStart: fromStart))
     }
 }
 

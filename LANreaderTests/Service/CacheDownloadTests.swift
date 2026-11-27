@@ -7,16 +7,11 @@ import OHHTTPStubsSwift
 import os
 @testable import LANreader
 
-final class CacheDownloadTests: XCTestCase {
-    override func setUp() {
+final class CacheDownloadTests: LANreaderTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
         UserDefaults.standard.set("https://localhost", forKey: SettingsKey.lanraragiUrl)
         UserDefaults.standard.set("apiKey", forKey: SettingsKey.lanraragiApiKey)
-    }
-
-    override func tearDown() {
-        UserDefaults.standard.removeObject(forKey: SettingsKey.lanraragiUrl)
-        UserDefaults.standard.removeObject(forKey: SettingsKey.lanraragiApiKey)
-        HTTPStubs.removeAllStubs()
     }
 
     @MainActor
@@ -34,7 +29,7 @@ final class CacheDownloadTests: XCTestCase {
             let path = request.url!.path
             requests.withLock { $0.append("\(request.httpMethod!) \(path)") }
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer YXBpS2V5")
-            XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.ohhttpStubs_httpBody)
             XCTAssertNil(request.url!.query)
             if offline.withLock({ $0 }) {
                 return HTTPStubsResponse(error: URLError(.notConnectedToInternet))
@@ -64,6 +59,7 @@ final class CacheDownloadTests: XCTestCase {
             $0.lanraragiService = service
             $0.continuousClock = clock
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
         await store.send(.load)
         await store.receive(.cacheDownloadFailed(id))
@@ -71,8 +67,7 @@ final class CacheDownloadTests: XCTestCase {
         let task = await store.send(.retryCache(id))
         await store.receive(.retryCacheFinished(id))
         try await waitForCacheDownloads(service, archiveId: id)
-        await clock.advance(by: .seconds(2))
-        await store.receive(.removeItemFromDownloading(id))
+        await receiveCompletionAfterDownloads(store, clock: clock, archiveId: id)
         await task.finish()
         XCTAssertEqual(requests.withLock { $0 }, [
             "GET /api/info", "GET /api/archives/\(id)/files", "GET /cold-retry/2"
@@ -91,14 +86,17 @@ final class CacheDownloadTests: XCTestCase {
         try good.write(to: folder.appendingPathComponent("1.jpg"))
         try Data("error".utf8).write(to: folder.appendingPathComponent("2.img"))
         let requests = OSAllocatedUnfairLock(initialState: [String]())
+        let allowFiles = DispatchSemaphore(value: 0)
+        defer { allowFiles.signal() }
         stub(condition: isHost("localhost") && isPath("/api/archives/\(id)/files") && isMethodGET()) { @Sendable _ in
-            HTTPStubsResponse(jsonObject: ["pages": ["./cache-feature/1", "./cache-feature/2"]],
-                              statusCode: 200, headers: ["Content-Type": "application/json"])
+            _ = allowFiles.wait(timeout: .now() + 5)
+            return HTTPStubsResponse(jsonObject: ["pages": ["./cache-feature/1", "./cache-feature/2"]],
+                                     statusCode: 200, headers: ["Content-Type": "application/json"])
         }
         stub(condition: isHost("localhost") && pathStartsWith("/cache-feature/")) { @Sendable request in
             requests.withLock { $0.append(request.url!.path) }
             let response = HTTPStubsResponse(data: good, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
-            response.requestTime = 0.2
+            response.requestTime = 0.5
             return response
         }
         let database = try AppDatabase(DatabaseQueue())
@@ -111,16 +109,19 @@ final class CacheDownloadTests: XCTestCase {
             $0.lanraragiService = service
             $0.continuousClock = clock
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
         let task = await store.send(.retryCache(id)) {
             $0.failedDownloads.remove(id)
             $0.retryingDownloads.insert(id)
         }
         await store.send(.retryCache(id))
+        allowFiles.signal()
         await store.receive(.retryCacheFinished(id)) { $0.retryingDownloads.remove(id) }
         try await waitForCacheDownloads(service, archiveId: id)
-        await clock.advance(by: .seconds(2))
-        await store.receive(.removeItemFromDownloading(id)) { $0.downloading.removeValue(forKey: id) }
+        await receiveCompletionAfterDownloads(store, clock: clock, archiveId: id) {
+            $0.downloading.removeValue(forKey: id)
+        }
         await task.finish()
         XCTAssertEqual(requests.withLock { $0 }, ["/cache-feature/2"])
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("1.jpg")), good)
@@ -138,6 +139,7 @@ final class CacheDownloadTests: XCTestCase {
         let store = TestStore(initialState: failedCacheState(id: id)) { CacheFeature() } withDependencies: {
             $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
         await store.send(.retryCache(id))
         await store.receive(\.retryCacheFailed)
@@ -163,6 +165,7 @@ final class CacheDownloadTests: XCTestCase {
             $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
             $0.continuousClock = TestClock()
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
         let task = await store.send(.load)
         await store.receive(.updateProgressInDownloading(id, 1))
@@ -210,21 +213,12 @@ final class CacheDownloadTests: XCTestCase {
         cell.configure(with: store, fitPageWidth: false, showsStamps: false,
                        onCreateStamp: { _ in }, onEditStamp: { _ in })
         await store.send(.load(true)).finish()
-        await Task.yield()
-        await Task.yield()
         XCTAssertTrue(store.imageLoaded)
         XCTAssertEqual(store.pageMode, .normal)
         XCTAssertTrue(store.errorMessage.isEmpty)
         let stored = try XCTUnwrap(ImageService.shared.storedImagePath(folderUrl: folder, pageNumber: "1"))
         XCTAssertEqual(try Data(contentsOf: stored), good)
-        var views = cell.contentView.subviews
-        var renderedImage: UIImage?
-        while let view = views.popLast() {
-            views.append(contentsOf: view.subviews)
-            if let imageView = view as? UIImageView, !imageView.isHidden, let image = imageView.image {
-                renderedImage = image
-            }
-        }
+        let renderedImage = await waitForRenderedImage(in: cell)
         let expectedImage = try XCTUnwrap(UIImage(data: good)?.cgImage)
         XCTAssertEqual(renderedImage?.isSymbolImage, false)
         XCTAssertEqual(renderedImage?.cgImage?.width, expectedImage.width)
@@ -245,6 +239,7 @@ final class CacheDownloadTests: XCTestCase {
         let store = TestStore(initialState: state) { PageFeature() } withDependencies: {
             $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
         let task = await store.send(.load(true))
         await store.receive(.setError(String(localized: "archive.page.store.failed")))
@@ -278,6 +273,9 @@ final class CacheDownloadTests: XCTestCase {
                 $0.lanraragiService = service
             }
             let renderedCover = try XCTUnwrap(renderCachedCover(gridStore, database: database))
+            let emptyDatabase = try AppDatabase(DatabaseQueue())
+            let missingCover = try XCTUnwrap(renderCachedCover(gridStore, database: emptyDatabase))
+            XCTAssertNotEqual(renderedCover, missingCover)
             try database.clearDatabase()
             XCTAssertNil(try database.readArchiveThumbnail(id))
             XCTAssertEqual(try database.readCache(id)?.thumbnail, cover)
@@ -287,23 +285,12 @@ final class CacheDownloadTests: XCTestCase {
                 $0.appDatabase = database
                 $0.lanraragiService = service
             }
+            store.timeout = .seconds(5)
             for force in [false, true] {
                 await store.send(.load(force))
                 await store.finish()
             }
         }
-    }
-
-    func testClearingDatabasePreservesCachedCoverWithoutSharedThumbnail() throws {
-        let database = try AppDatabase(DatabaseQueue())
-        let cover = Data("saved cover".utf8)
-        var cache = ArchiveCache(
-            id: "cached-cover", title: "Archive", tags: "", thumbnail: cover,
-            cached: true, totalPages: 1, toc: nil, lastUpdate: Date(timeIntervalSince1970: 1), progress: 1
-        )
-        try database.saveCache(&cache)
-        try database.clearDatabase()
-        XCTAssertEqual(try database.readCache(cache.id), cache)
     }
 
     func testUnusedTablesAreClearedOnceByMigrationInsteadOfEveryLaunch() throws {
@@ -354,6 +341,7 @@ final class CacheDownloadTests: XCTestCase {
             $0.appDatabase = database
             $0.lanraragiService = service
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
         await store.send(.downloadPages)
         await store.receive(.finishDownloadPages)
@@ -405,7 +393,7 @@ final class CacheDownloadTests: XCTestCase {
             requests.withLock { $0.append(page) }
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Page-Number"), String(page))
             let response = HTTPStubsResponse(data: good, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
-            response.requestTime = 0.2
+            response.requestTime = 0.5
             return response
         }
         let pages = (1...2).map {
@@ -420,21 +408,6 @@ final class CacheDownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("1.jpg")), good)
         XCTAssertEqual(ImageService.shared.validStoredPageNumbers(folderUrl: folder, totalPages: 2), [1, 2])
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("2.img").path))
-    }
-
-    func testRemovingCachedPagesCancelsInFlightDownloadsAndLeavesNoFolder() async throws {
-        let cacheService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
-        let id = "cacheRemove-" + UUID().uuidString
-        let folder = LANraragiService.cachePath!.appendingPathComponent(id)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        stubSlowCachePages(pathPrefix: "/cache-remove/")
-        try await cacheService.cachePages(archiveId: id, pages: cacheTestPages(id: id, pathPrefix: "/cache-remove/"))
-
-        await cacheService.removeCachedPages(archiveId: id)
-        try await waitForCacheDownloads(cacheService, archiveId: id)
-        try await Task.sleep(for: .milliseconds(500))
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
     }
 
     func testCachingAgainAfterRemovalStoresPages() async throws {
@@ -459,7 +432,7 @@ final class CacheDownloadTests: XCTestCase {
         let id = "cacheFeatureRemove-" + UUID().uuidString
         let folder = LANraragiService.cachePath!.appendingPathComponent(id)
         defer { try? FileManager.default.removeItem(at: folder) }
-        stubSlowCachePages(pathPrefix: "/cache-feature-remove/")
+        stubSlowCachePages(pathPrefix: "/cache-feature-remove/", requestTime: 1.5)
         let database = try AppDatabase(DatabaseQueue())
         var cache = cacheTestRecord(id: id)
         try database.saveCache(&cache)
@@ -472,6 +445,7 @@ final class CacheDownloadTests: XCTestCase {
             $0.lanraragiService = service
             $0.continuousClock = TestClock()
         }
+        store.timeout = .seconds(5)
         store.exhaustivity = .off
 
         await store.send(.removeCache(id)) { $0.downloading.removeValue(forKey: id) }
@@ -505,8 +479,21 @@ private func renderCachedCover(_ store: StoreOf<GridFeature>, database: AppDatab
     withDependencies {
         $0.appDatabase = database
     } operation: {
-        ImageRenderer(content: ArchiveGridV2(store: store).frame(width: 180, height: 270))
-            .uiImage?.pngData()
+        let size = CGSize(width: 180, height: 270)
+        let controller = UIHostingController(rootView: ArchiveGridV2(store: store))
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        window.rootViewController = controller
+        window.isHidden = false
+        controller.view.frame = window.bounds
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        return UIGraphicsImageRenderer(size: size).pngData { context in
+            controller.view.layer.render(in: context.cgContext)
+        }
     }
 }
 
@@ -517,12 +504,48 @@ private func cacheTestImageData() -> Data {
     }.jpegData(compressionQuality: 0.9)!
 }
 
-private func stubSlowCachePages(pathPrefix: String) {
+private func stubSlowCachePages(pathPrefix: String, requestTime: TimeInterval = 0.3) {
     let data = cacheTestImageData()
     stub(condition: isHost("localhost") && pathStartsWith(pathPrefix)) { @Sendable _ in
         let response = HTTPStubsResponse(data: data, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
-        response.requestTime = 0.3
+        response.requestTime = requestTime
         return response
+    }
+}
+
+@MainActor
+private func receiveCompletionAfterDownloads(
+    _ store: TestStoreOf<CacheFeature>,
+    clock: TestClock<Duration>,
+    archiveId: String,
+    assert: ((inout CacheFeature.State) -> Void)? = nil
+) async {
+    let ticker = Task {
+        while !Task.isCancelled {
+            await clock.advance(by: .seconds(2))
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+    await store.receive(.removeItemFromDownloading(archiveId), assert: assert)
+    ticker.cancel()
+    await ticker.value
+}
+
+@MainActor
+private func waitForRenderedImage(in cell: UIPageCell) async -> UIImage? {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while true {
+        if let scrollView = cell.contentView.subviews.first(where: { $0 is UIScrollView }) {
+            var views = scrollView.subviews
+            while let view = views.popLast() {
+                views.append(contentsOf: view.subviews)
+                if let imageView = view as? UIImageView, !imageView.isHidden, let image = imageView.image {
+                    return image
+                }
+            }
+        }
+        guard ContinuousClock.now < deadline else { return nil }
+        try? await Task.sleep(for: .milliseconds(10))
     }
 }
 

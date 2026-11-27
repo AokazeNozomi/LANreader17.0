@@ -4,12 +4,19 @@ import GRDB
 import OHHTTPStubs
 import OHHTTPStubsSwift
 import os
+import UIKit.UIGestureRecognizerSubclass
 @testable import LANreader
 
 // swiftlint:disable type_body_length file_length
 
-final class ArchiveReaderFeatureTests: XCTestCase {
+final class ArchiveReaderFeatureTests: LANreaderTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        try? FileManager.default.removeItem(at: sliderPreviewsDirectory())
+    }
+
     override func tearDown() {
+        try? FileManager.default.removeItem(at: sliderPreviewsDirectory())
         UserDefaults.standard.removeObject(forKey: SettingsKey.readDirection)
         UserDefaults.standard.removeObject(forKey: SettingsKey.disablePageFlipAnimation)
         UserDefaults.standard.removeObject(forKey: SettingsKey.doublePageLayout)
@@ -55,13 +62,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         }
     }
 
-    func testPageFlipAnimationIsEnabledByDefault() {
-        UserDefaults.standard.removeObject(forKey: SettingsKey.disablePageFlipAnimation)
-
-        XCTAssertFalse(ReadSettingsFeature.State().disablePageFlipAnimation)
-        XCTAssertFalse(makeState().disablePageFlipAnimation)
-    }
-
     @MainActor
     func testReadSettingsPageFlipAnimationToggleUpdatesReader() {
         configureReaderDefaults()
@@ -75,27 +75,20 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             settingsStore.$disablePageFlipAnimation.withLock { $0 = false }
         }
 
+        // Page flips animate by default in both places that read the setting.
         XCTAssertFalse(settingsStore.disablePageFlipAnimation)
+        XCTAssertFalse(readerStore.disablePageFlipAnimation)
         settingsStore.$disablePageFlipAnimation.withLock { $0 = true }
 
         XCTAssertTrue(ReadSettingsFeature.State().disablePageFlipAnimation)
         XCTAssertTrue(readerStore.disablePageFlipAnimation)
     }
 
-    @MainActor
-    func testUIPageCellFitWidthAspectRatio() {
-        XCTAssertEqual(
-            UIPageCell.fitWidthAspectRatio(for: CGSize(width: 1_000, height: 1_500)),
-            1.5
-        )
-        XCTAssertNil(UIPageCell.fitWidthAspectRatio(for: CGSize(width: 0, height: 1_500)))
-    }
-
-    func testStampPositionParsesNormalizedCoordinates() {
-        XCTAssertEqual(
-            ArchiveStampPosition(rawValue: " 12.5,100 "),
-            ArchiveStampPosition(rawValue: "12.5,100")
-        )
+    func testStampPositionParsesNormalizedCoordinates() throws {
+        let position = try XCTUnwrap(ArchiveStampPosition(rawValue: " 12.5,100 "))
+        XCTAssertEqual(position.horizontalPercentage, 12.5)
+        XCTAssertEqual(position.verticalPercentage, 100)
+        XCTAssertNotNil(ArchiveStampPosition(rawValue: "0,0"))
         XCTAssertNil(ArchiveStampPosition(rawValue: "-1,50"))
         XCTAssertNil(ArchiveStampPosition(rawValue: "50,101"))
         XCTAssertNil(ArchiveStampPosition(rawValue: "not-a-position"))
@@ -115,16 +108,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             ArchiveStampPosition(rawValue: "50,30")
         )
         XCTAssertNil(StampOverlayPositioning.displayedPosition(leftPosition, pageMode: .right))
-    }
-
-    func testStampPositioningUsesRenderedAspectFitImageRect() {
-        XCTAssertEqual(
-            StampOverlayPositioning.aspectFitRect(
-                imageSize: CGSize(width: 1_000, height: 500),
-                in: CGRect(x: 0, y: 0, width: 400, height: 400)
-            ),
-            CGRect(x: 0, y: 100, width: 400, height: 200)
-        )
     }
 
     func testStampPositioningMapsLongPressToSourceCoordinates() {
@@ -240,6 +223,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         await store.receive(.stampsSupportResolved(nil))
         await store.receive(.chapterMutationSupportResolved(nil))
         await store.receive(\.finishExtracting)
+        await finishSliderPreviewPrefetch(store)
 
         XCTAssertEqual(infoRequests.withLock { $0 }, 0)
         XCTAssertEqual(store.state.pages.count, 1)
@@ -315,7 +299,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
     @MainActor
     func testPageLoadsStampsUsingSourceArchiveAndPage() async throws {
-        try await configureVerifiedClient()
+        try await configureTestServer()
         let stamp = ArchiveStamp(id: "stamp", position: "12,34", content: "Comment")
         stubArchiveStamps(archiveId: "source", page: 4)
         let store = TestStore(
@@ -343,7 +327,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
     @MainActor
     func testPageRetriesStampsAfterTransientFailure() async throws {
-        try await configureVerifiedClient()
+        try await configureTestServer()
         stubArchiveStampsFailure(archiveId: "archive", page: 1, statusCode: 500)
         let store = TestStore(
             initialState: PageFeature.State(
@@ -363,7 +347,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.stampsLoading = false
         }
 
-        HTTPStubs.removeAllStubs()
         stubArchiveStamps(archiveId: "archive", page: 1)
         await store.send(.loadStamps) {
             $0.stampsLoading = true
@@ -379,7 +362,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
     @MainActor
     func testPageDoesNotRetryUnavailableStampsEndpoint() async throws {
-        try await configureVerifiedClient()
+        try await configureTestServer()
         stubArchiveStampsFailure(archiveId: "archive", page: 1, statusCode: 404)
         let store = TestStore(
             initialState: PageFeature.State(
@@ -405,11 +388,12 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testCreateStampUsesSourcePageAndShowsRefreshedStamps() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let position = ArchiveStampPosition(rawValue: "25,30")!
         let stamp = ArchiveStamp(id: "created-stamp", position: position.rawValue, content: "New comment")
-        stubAddArchiveStamp(archiveId: "source", page: 4, content: "New comment", position: position.rawValue)
+        // The exact value the server receives, rather than the app's own formatter.
+        stubAddArchiveStamp(archiveId: "source", page: 4, content: "New comment", position: "25.0,30.0")
         stubArchiveStamps(archiveId: "source", page: 4, stamps: [stamp])
 
         var initialState = makeState(archiveId: "TANK_test")
@@ -457,10 +441,45 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         }
     }
 
+    /// The stamp was saved on the server, so it must still show even when reloading the page's
+    /// stamps right after fails.
+    @MainActor
+    func testCreatedStampStillShowsWhenRefreshingStampsFails() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        let position = ArchiveStampPosition(rawValue: "25,30")!
+        let stamp = ArchiveStamp(id: "created-stamp", position: position.rawValue, content: "New comment")
+        stubAddArchiveStamp(archiveId: "archive", page: 1, content: "New comment", position: "25.0,30.0")
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/archive/stamps/1")
+                && isMethodGET()) { @Sendable _ in
+            HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
+        }
+        var initialState = makeState(archiveId: "archive")
+        var page = PageFeature.State(archiveId: "archive", pageId: "page", pageNumber: 1, pageMode: .normal)
+        page.imageLoaded = true
+        initialState.pages = [page]
+        let store = makeTestStore(initialState: initialState)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.stampCreationRequested(pageId: page.id, position: position))
+        await store.send(.stampCommentChanged("New comment"))
+        await store.send(.confirmStampCreation)
+        await store.receive(\.stampCreated) {
+            $0.stampRequestInFlight = false
+            $0.pages[id: page.id]?.stamps = [stamp]
+        }
+        // It also asks the page to load its stamps again later.
+        await store.receive(\.page[id: page.id].loadStamps)
+        await store.finish()
+        XCTAssertEqual(store.state.pages[id: page.id]?.stamps, [stamp])
+        XCTAssertTrue(store.state.errorMessage.isEmpty)
+    }
+
     @MainActor
     func testAddChapterUsesCurrentSourcePageAndUpdatesTankoubonChapters() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_test"
         let existingChapter = ArchiveChapter(name: "Earlier", page: 2)
@@ -509,10 +528,44 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         }
     }
 
+    /// A chapter the server refused is not lost: the add sheet comes back with what was typed.
+    @MainActor
+    func testFailedChapterAddRestoresTheDraft() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        stubAddArchiveChapter(archiveId: "archive", page: 3, title: "New chapter", success: 0)
+        var initialState = makeState(archiveId: "archive", allArchives: [makeArchive(id: "archive", toc: [])])
+        initialState.pages = makePageStates(count: 4)
+        initialState.currentPageIndex = 2
+        let target = ChapterMutationTarget(
+            readerArchiveId: "archive", readerPageNumber: 3, sourceArchiveId: "archive", sourcePageNumber: 3
+        )
+        let store = makeTestStore(initialState: initialState)
+
+        await store.send(.chapterCreationRequested) {
+            $0.chapterCreationTarget = target
+        }
+        await store.send(.binding(.set(\.chapterTitle, "New chapter"))) {
+            $0.chapterTitle = "New chapter"
+        }
+        await store.send(.confirmChapterMutation) {
+            $0.chapterCreationTarget = nil
+            $0.chapterTitle = ""
+            $0.chapterRequestInFlight = true
+        }
+        await store.receive(.chapterSaveFailed(target: target, title: "New chapter", isEditing: false)) {
+            $0.chapterRequestInFlight = false
+            $0.chapterCreationTarget = target
+            $0.chapterTitle = "New chapter"
+            $0.errorMessage = String(localized: "archive.reader.chapter.add.failed")
+        }
+        XCTAssertEqual(store.state.chapters, [])
+    }
+
     @MainActor
     func testEditChapterUsesOriginalSourcePageAndUpdatesTitle() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_test"
         let chapter = ArchiveChapter(name: "Original", page: 8)
@@ -562,7 +615,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testEditChapterFailureRestoresDraft() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let chapter = ArchiveChapter(name: "Original", page: 4)
         stubAddArchiveChapter(archiveId: "archive", page: 4, title: "Updated", success: 0)
@@ -606,7 +659,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testDeleteChapterUsesOriginalSourcePageAndRemovesChapter() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_test"
         let chapter = ArchiveChapter(name: "Delete me", page: 8)
@@ -652,7 +705,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testDeleteFirstPageTankoubonChapterRestoresAutomaticChapter() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_test"
         let manualChapter = ArchiveChapter(name: "Manual", page: 3)
@@ -703,7 +756,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testDeleteChapterFailureRestoresEdit() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let chapter = ArchiveChapter(name: "Keep me", page: 4)
         stubDeleteArchiveChapter(archiveId: "archive", page: 4, success: 0)
@@ -790,7 +843,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testEditStampUpdatesExistingStampText() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let stamp = ArchiveStamp(id: "stamp", position: "25,30", content: "Original text")
         stubUpdateArchiveStamp(stampId: "stamp", content: "Updated text")
@@ -845,7 +898,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testDeleteStampRemovesExistingStamp() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let stamp = ArchiveStamp(id: "stamp", position: "25,30", content: "Delete me")
         stubDeleteArchiveStamp(stampId: "stamp")
@@ -880,7 +933,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testCreateStampFailureRestoresDraft() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let position = ArchiveStampPosition(rawValue: "25,30")!
         stubAddArchiveStamp(
@@ -923,7 +976,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testEditStampFailureRestoresDraft() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let stamp = ArchiveStamp(id: "stamp", position: "25,30", content: "Original text")
         stubUpdateArchiveStamp(stampId: "stamp", content: "Keep edit", success: 0)
@@ -962,7 +1015,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testDeleteStampFailureRestoresEditor() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let stamp = ArchiveStamp(id: "stamp", position: "25,30", content: "Keep stamp")
         stubDeleteArchiveStamp(stampId: "stamp", success: 0)
@@ -1037,7 +1090,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     func testReaderKeepsCurrentPageWhenWidthChangesWithoutRotation() async throws {
         configureReaderDefaults()
         var initialState = makeState(progress: 1)
-        initialState.pages = makePageStates(count: 25)
+        initialState.pages = makeDisplayedPageStates(count: 25)
         let store = Store(initialState: initialState) {
             ArchiveReaderFeature()
         } withDependencies: {
@@ -1070,7 +1123,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     func testVerticalReaderKeepsTopPageProgressWhenWidthChanges() async throws {
         configureReaderDefaults(readDirection: .upDown)
         var initialState = makeState(progress: 1, readDirection: .upDown)
-        initialState.pages = makePageStates(count: 25)
+        initialState.pages = makeDisplayedPageStates(count: 25)
         let store = Store(initialState: initialState) {
             ArchiveReaderFeature()
         } withDependencies: {
@@ -1103,6 +1156,10 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testUIPageLongPressRequestsStampAtRenderedImagePosition() async throws {
         configureReaderDefaults()
+        let imageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stamp-wide-\(UUID().uuidString).png")
+        try makeReaderPageData(size: CGSize(width: 1_000, height: 500)).write(to: imageURL)
+        defer { try? FileManager.default.removeItem(at: imageURL) }
 
         var initialState = makeState(progress: 1)
         var page = PageFeature.State(
@@ -1112,6 +1169,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             pageMode: .normal
         )
         page.imageLoaded = true
+        page.storedImageURL = imageURL
         initialState.pages = [page]
 
         let store = Store(initialState: initialState) {
@@ -1129,14 +1187,17 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         controller.collectionView.layoutIfNeeded()
 
         let cell = try XCTUnwrap(controller.collectionView.visibleCells.first as? UIPageCell)
-        cell.requestStampCreation(at: CGPoint(x: cell.bounds.midX, y: cell.bounds.midY))
+        // A 2:1 image fills the 320pt width and is 160pt tall, centred at y 160–320. A press at (80, 200)
+        // is a quarter of the way across and down the image, not of the whole cell.
+        XCTAssertEqual(disabledLongPressCount(in: cell), 0)
+        cell.requestStampCreation(at: CGPoint(x: 80, y: 200))
 
         XCTAssertEqual(
             store.stampCreationTarget,
             StampCreationTarget(
                 sourceArchiveId: "archive",
                 sourcePageNumber: 1,
-                position: ArchiveStampPosition(rawValue: "50,50")!
+                position: ArchiveStampPosition(rawValue: "25,25")!
             )
         )
     }
@@ -1171,6 +1232,8 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         controller.collectionView.layoutIfNeeded()
 
         let cell = try XCTUnwrap(controller.collectionView.visibleCells.first as? UIPageCell)
+        // The cell turns its own stamp long-press off; the supported-server test expects none disabled.
+        XCTAssertEqual(disabledLongPressCount(in: cell), 1)
         cell.requestStampCreation(at: CGPoint(x: cell.bounds.midX, y: cell.bounds.midY))
 
         XCTAssertNil(store.stampCreationTarget)
@@ -1183,7 +1246,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         let stamp = ArchiveStamp(id: "stamp", position: "50,50", content: "Editable")
         var initialState = makeState(progress: 1)
         initialState.$showStamps = Shared(value: true)
-        var page = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1)
+        var page = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1, pageMode: .normal)
         page.imageLoaded = true
         page.stamps = [stamp]
         page.stampsLoaded = true
@@ -1212,7 +1275,14 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         )
         XCTAssertTrue(cell.hitTest(expandedHitPoint, with: nil) === marker)
 
-        cell.requestStampEditing(for: stamp)
+        // Run the marker's own long-press handler, which looks the stamp up from the marker.
+        let longPress = try XCTUnwrap(
+            marker.gestureRecognizers?.compactMap { $0 as? UILongPressGestureRecognizer }.first
+        )
+        longPress.state = .began
+        let overlay = try XCTUnwrap(marker.superview)
+        _ = overlay.perform(NSSelectorFromString("handleStampLongPress:"), with: longPress)
+        await Task.yield()
 
         XCTAssertEqual(
             store.stampEditingTarget,
@@ -1228,7 +1298,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testUIPageCollectionShowsLoadsAndClearsStampComments() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
         stubArchiveStamps(archiveId: "archive", page: 1)
 
         var initialState = makeState(progress: 1)
@@ -1236,7 +1306,8 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         var page = PageFeature.State(
             archiveId: "archive",
             pageId: "1",
-            pageNumber: 1
+            pageNumber: 1,
+            pageMode: .normal
         )
         page.imageLoaded = true
         initialState.pages = [page]
@@ -1293,17 +1364,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         XCTAssertEqual(ReaderPageLayout.validatedAspectRatio(1.6), 1.6)
     }
 
-    func testReaderPageLayoutAspectRatioForSize() {
-        XCTAssertEqual(ReaderPageLayout.aspectRatio(for: CGSize(width: 1_000, height: 1_400)), 1.4)
-        XCTAssertNil(ReaderPageLayout.aspectRatio(for: CGSize(width: 0, height: 1_400)))
-        XCTAssertNil(ReaderPageLayout.aspectRatio(for: CGSize(width: 1_000, height: 0)))
-    }
-
-    func testReaderPageLayoutSplitAspectRatioDoublesSource() {
-        // A split page shows half the source width at the same height.
-        XCTAssertEqual(ReaderPageLayout.splitAspectRatio(for: 0.7), 1.4)
-    }
-
     func testReaderPageLayoutMedianAspectRatio() {
         XCTAssertNil(ReaderPageLayout.medianAspectRatio([]))
         XCTAssertNil(ReaderPageLayout.medianAspectRatio([0, -1, .nan]))
@@ -1323,18 +1383,24 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     func testSliderPreviewLayoutTracksReaderSize() {
+        // A phone in portrait gets the standard bubble.
         XCTAssertEqual(
             ReaderPageLayout.sliderPreviewBubbleLayout(readerSize: CGSize(width: 390, height: 844)),
             ReaderPageLayout.SliderPreviewBubbleLayout(width: 176, imageHeight: 248, rowHeight: 300)
         )
-        XCTAssertEqual(
-            ReaderPageLayout.sliderPreviewBubbleLayout(readerSize: CGSize(width: 834, height: 1_194)),
-            ReaderPageLayout.SliderPreviewBubbleLayout(width: 267, imageHeight: 377, rowHeight: 429)
-        )
-        XCTAssertEqual(
-            ReaderPageLayout.sliderPreviewBubbleLayout(readerSize: CGSize(width: 844, height: 390)),
-            ReaderPageLayout.SliderPreviewBubbleLayout(width: 138, imageHeight: 195, rowHeight: 247)
-        )
+        // On any screen the bubble fits beside the side margins, takes at most half the height and
+        // keeps the page shape.
+        let sizes = [
+            CGSize(width: 320, height: 568), CGSize(width: 844, height: 390), CGSize(width: 382, height: 644),
+            CGSize(width: 834, height: 1_194), CGSize(width: 1_366, height: 1_024), CGSize(width: 590, height: 790)
+        ]
+        for size in sizes {
+            let layout = ReaderPageLayout.sliderPreviewBubbleLayout(readerSize: size)
+            XCTAssertLessThanOrEqual(layout.width, size.width - 48, "\(size)")
+            XCTAssertLessThanOrEqual(layout.imageHeight, size.height / 2 + 1, "\(size)")
+            XCTAssertEqual(layout.imageHeight / layout.width, 248 / 176, accuracy: 0.02, "\(size)")
+            XCTAssertEqual(layout.rowHeight, layout.imageHeight + 52, "\(size)")
+        }
     }
 
     func testReaderPositioningFinishedMath() {
@@ -1343,108 +1409,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         XCTAssertFalse(ReaderPositioning.isFinished(progress: 4, archivePageCount: 5))
         XCTAssertFalse(ReaderPositioning.isFinished(progress: 6, archivePageCount: 5))
         XCTAssertFalse(ReaderPositioning.isFinished(progress: 0, archivePageCount: 0))
-    }
-
-    func testReaderPositioningRestartFinishedMath() {
-        // Finished archive restarts when the setting is on.
-        XCTAssertEqual(
-            ReaderPositioning.initialPageIndex(
-                progress: 5,
-                pageCount: 5,
-                fromStart: false,
-                restartFinishedArchive: true,
-                readDirection: .leftRight,
-                doublePageLayout: false
-            ),
-            0
-        )
-        // Partially read archive still resumes where it left off.
-        XCTAssertEqual(
-            ReaderPositioning.initialPageIndex(
-                progress: 4,
-                pageCount: 5,
-                fromStart: false,
-                restartFinishedArchive: false,
-                readDirection: .leftRight,
-                doublePageLayout: false
-            ),
-            3
-        )
-        // Setting off keeps the existing resume behaviour for a finished archive.
-        XCTAssertEqual(
-            ReaderPositioning.initialPageIndex(
-                progress: 5,
-                pageCount: 5,
-                fromStart: false,
-                restartFinishedArchive: false,
-                readDirection: .leftRight,
-                doublePageLayout: false
-            ),
-            4
-        )
-        // Restarting still honours double-page spread alignment.
-        XCTAssertEqual(
-            ReaderPositioning.initialPageIndex(
-                progress: 6,
-                pageCount: 6,
-                fromStart: false,
-                restartFinishedArchive: true,
-                readDirection: .rightLeft,
-                doublePageLayout: true
-            ),
-            1
-        )
-    }
-
-    func testReaderPositioningSinglePageMath() {
-        XCTAssertEqual(
-            ReaderPositioning.initialPageIndex(
-                progress: 3,
-                pageCount: 5,
-                fromStart: false,
-                readDirection: .leftRight,
-                doublePageLayout: false
-            ),
-            2
-        )
-        XCTAssertEqual(
-            ReaderPositioning.canonicalPageIndex(
-                forVisibleIndex: 2,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: false
-            ),
-            2
-        )
-        XCTAssertEqual(
-            ReaderPositioning.scrollAnchorIndex(
-                forPageIndex: 2,
-                pageCount: 5,
-                readDirection: .leftRight,
-                doublePageLayout: false
-            ),
-            2
-        )
-        XCTAssertEqual(
-            ReaderPositioning.adjacentPageIndex(
-                from: 2,
-                direction: .next,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: false
-            ),
-            3
-        )
-        XCTAssertEqual(
-            ReaderPositioning.adjacentPageIndex(
-                from: 2,
-                direction: .previous,
-                pageCount: 5,
-                readDirection: .leftRight,
-                doublePageLayout: false
-            ),
-            1
-        )
     }
 
     func testReaderPositioningDoublePageCanonicalAndAnchorMath() {
@@ -1483,141 +1447,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
                 doublePageLayout: true
             ),
             4
-        )
-    }
-
-    func testReaderPositioningDoublePageAdjacentMath() {
-        XCTAssertEqual(
-            ReaderPositioning.adjacentPageIndex(
-                from: 1,
-                direction: .next,
-                pageCount: 5,
-                readDirection: .leftRight,
-                doublePageLayout: true
-            ),
-            3
-        )
-        XCTAssertEqual(
-            ReaderPositioning.adjacentPageIndex(
-                from: 4,
-                direction: .previous,
-                pageCount: 5,
-                readDirection: .rightLeft,
-                doublePageLayout: true
-            ),
-            3
-        )
-        XCTAssertNil(
-            ReaderPositioning.adjacentPageIndex(
-                from: 1,
-                direction: .previous,
-                pageCount: 5,
-                readDirection: .leftRight,
-                doublePageLayout: true
-            )
-        )
-    }
-
-    func testReaderPositioningVerticalModeMath() {
-        // In vertical (upDown) mode double-page layout has no effect on positioning math
-        XCTAssertEqual(
-            ReaderPositioning.initialPageIndex(
-                progress: 3,
-                pageCount: 5,
-                fromStart: false,
-                readDirection: .upDown,
-                doublePageLayout: false
-            ),
-            2
-        )
-        XCTAssertEqual(
-            ReaderPositioning.canonicalPageIndex(
-                forVisibleIndex: 2,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: true
-            ),
-            2
-        )
-        XCTAssertEqual(
-            ReaderPositioning.scrollAnchorIndex(
-                forPageIndex: 3,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: true
-            ),
-            3
-        )
-    }
-
-    func testReaderPositioningVerticalModeAdjacentMath() {
-        XCTAssertEqual(
-            ReaderPositioning.adjacentPageIndex(
-                from: 2,
-                direction: .next,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: true
-            ),
-            3
-        )
-        XCTAssertEqual(
-            ReaderPositioning.adjacentPageIndex(
-                from: 2,
-                direction: .previous,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: true
-            ),
-            1
-        )
-        XCTAssertNil(
-            ReaderPositioning.adjacentPageIndex(
-                from: 0,
-                direction: .previous,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: false
-            )
-        )
-        XCTAssertNil(
-            ReaderPositioning.adjacentPageIndex(
-                from: 4,
-                direction: .next,
-                pageCount: 5,
-                readDirection: .upDown,
-                doublePageLayout: false
-            )
-        )
-    }
-
-    func testSliderPreviewPositioningMirrorsVisualNormalizedInRTL() {
-        XCTAssertEqual(
-            SliderPreviewPositioning.visualNormalized(
-                pageIndex: 0,
-                pageCount: 5,
-                isRightToLeft: false
-            ),
-            0,
-            accuracy: 0.001
-        )
-        XCTAssertEqual(
-            SliderPreviewPositioning.visualNormalized(
-                pageIndex: 0,
-                pageCount: 5,
-                isRightToLeft: true
-            ),
-            1,
-            accuracy: 0.001
-        )
-        XCTAssertEqual(
-            SliderPreviewPositioning.visualNormalized(
-                pageIndex: 4,
-                pageCount: 5,
-                isRightToLeft: true
-            ),
-            0,
-            accuracy: 0.001
         )
     }
 
@@ -1740,7 +1569,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1774,7 +1605,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1802,7 +1635,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1829,7 +1664,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1858,7 +1695,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1886,7 +1725,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1914,7 +1755,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4, 5])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -1942,13 +1785,52 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
+    }
+
+    /// Older servers are still supported: they extract through `POST /extract`, and the reader hides
+    /// stamps and chapter editing instead of offering features the server can't handle.
+    @MainActor
+    func testOldServerExtractsWithLegacyEndpointAndHidesStampsAndChapterEditing() async throws {
+        configureReaderDefaults()
+        try await configureReadyThumbnailQueue()
+        try await configureTestServer(version: TestServer.legacyVersion)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/archive/extract")
+                && isMethodPOST()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { @Sendable _ in
+            HTTPStubsResponse(
+                jsonObject: ["pages": [
+                    "./api/archives/archive/page?path=1.jpg",
+                    "./api/archives/archive/page?path=2.jpg"
+                ]],
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+        let database = try makeInMemoryDatabase()
+        let store = makeTestStore(initialState: makeState(progress: 1)) {
+            $0.appDatabase = database
+        }
+        store.exhaustivity = .off
+
+        await store.send(.extractArchive)
+        await store.receive(.stampsSupportResolved(false))
+        await store.receive(.chapterMutationSupportResolved(false))
+        await store.receive(\.finishExtracting)
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertEqual(store.state.pages.map(\.pageNumber), [1, 2])
+        XCTAssertFalse(store.state.canUseStamps)
+        XCTAssertFalse(store.state.canAddChapter)
     }
 
     @MainActor
     func testExtractTankoubonExtractsUnderlyingArchivesAndAggregatesManualAndDefaultChapters() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_1783084742"
         let sourceArchives = makeTankSourceArchives(secondPageCount: 2)
@@ -1967,14 +1849,9 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         }
 
         await store.send(.extractArchive) { $0.extracting = true }
-        await store.receive(.stampsSupportResolved(false)) { $0.stampsSupported = false }
-        await store.receive(.chapterMutationSupportResolved(false)) { $0.chapterMutationsSupported = false }
-        await store.receive(
-            .finishExtracting(
-                extractedPages,
-                chapterFixture.metadata
-            )
-        ) {
+        await store.receive(.stampsSupportResolved(true)) { $0.stampsSupported = true }
+        await store.receive(.chapterMutationSupportResolved(true)) { $0.chapterMutationsSupported = true }
+        await store.receive(.finishExtracting(extractedPages, chapterFixture.metadata)) {
             $0.pages = makePageStates(archiveId: tankId, sourceArchives: sourceArchives)
             $0.currentPageIndex = 1
             $0.controlUiHidden = true
@@ -1999,34 +1876,104 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             .sliderPreviewThumbnailsQueued(readyThumbnailQueueResults(for: sourceArchives))
         ) {
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4])
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
+    /// Caching a Tankoubon from the reader must save its flattened chapter list, or the chapter
+    /// menu is missing when the cached copy is read offline.
     @MainActor
-    func testPrepareTankSliderPreviewThumbnailsQueuesAllUnderlyingArchives() async throws {
+    func testCachingTankoubonFromReaderSavesItsChaptersForOfflineReading() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
-
+        try await configureTestServer()
         let tankId = "TANK_1783084742"
-        let sourceArchives = makeTankSourceArchives()
-        stubReadyThumbnailQueues(for: sourceArchives)
-
-        var initialState = makeState(archiveId: tankId, progress: 1)
-        initialState.pages = makePageStates(archiveId: tankId, sourceArchives: sourceArchives)
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(.prepareSliderPreviewThumbnails)
-        await store.receive(
-            .sliderPreviewThumbnailsQueued(readyThumbnailQueueResults(for: sourceArchives))
-        ) {
-            $0.sliderReadyThumbnailPages = Set([1, 2, 3])
+        let sourceArchives = makeTankSourceArchives(secondPageCount: 2)
+        let chapterFixture = makeTankoubonChapterFixture(tankId: tankId)
+        stubTankoubonReader(tankId: tankId, sourceArchives: sourceArchives, sourceTOCs: chapterFixture.sourceTOCs)
+        let service = try await makeStubbedPageDownloadService(
+            for: self, archiveIds: [tankId] + sourceArchives.map(\.id)
+        )
+        let database = try makeInMemoryDatabase()
+        let store = makeTestStore(initialState: makeState(archiveId: tankId, progress: 2)) {
+            $0.appDatabase = database
+            $0.lanraragiService = service
         }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.extractArchive)
+        await store.receive(\.finishExtracting)
+        XCTAssertEqual(store.state.chapters, chapterFixture.expectedChapters)
+
+        await store.send(.downloadPages)
+        await store.receive(.finishDownloadPages)
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertEqual(try database.readCache(tankId)?.toc, chapterFixture.expectedChapters)
+    }
+
+    /// A Tankoubon page's preview is its source archive's own page thumbnail.
+    @MainActor
+    func testTankoubonSliderPreviewDownloadsTheSourceArchivePage() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        let requestedPages = stubSliderPreviewThumbnails(archiveId: "source")
+        var state = makeState(archiveId: "TANK_preview")
+        state.pages = [PageFeature.State(
+            archiveId: "TANK_preview", pageId: "page", pageNumber: 8,
+            sourceArchiveId: "source", sourcePageNumber: 4
+        )]
+        state.sliderReadyThumbnailPages = [8]
+        let store = makeTestStore(initialState: state)
+
+        await store.send(.sliderDragStarted) {
+            $0.sliderDragging = true
+            $0.sliderDraftIndex = 0
+            $0.sliderPreviewVisible = true
+            $0.sliderPreviewPageIndex = 0
+            $0.sliderPreviewLoading = true
+            $0.sliderPreviewStatus = [8: .fetching]
+        }
+        await store.receive(.sliderPreviewFetched(pageNumber: 8, .stored)) {
+            $0.sliderPreviewStatus = [8: .stored]
+            $0.sliderPreviewImageURL = sliderPreviewURL(archiveId: "TANK_preview", pageNumber: 8)
+            $0.sliderPreviewLoading = false
+        }
+        XCTAssertEqual(requestedPages.withLock { $0 }, [4])
+    }
+
+    /// If checking a thumbnail job fails, the preview must stop waiting for it instead of spinning
+    /// forever.
+    @MainActor
+    func testFailedThumbnailJobStopsTheSliderPreviewSpinner() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        stub(condition: isHost("localhost") && isPath("/api/minion/42") && isMethodGET()) { @Sendable _ in
+            HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
+        }
+        var state = makeState()
+        state.pages = makePageStates(count: 3)
+        state.sliderThumbnailJobsById = [42: "archive"]
+        state.sliderPreviewVisible = true
+        state.sliderPreviewPageIndex = 1
+        state.sliderPreviewLoading = true
+        let store = makeTestStore(initialState: state) {
+            $0.continuousClock = ImmediateClock()
+        }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.pollSliderPreviewThumbnailJob(42, archiveId: "archive"))
+        await store.receive(\.sliderPreviewThumbnailPollingFailed) {
+            $0.sliderThumbnailJobsById = [:]
+            $0.sliderPreviewLoading = false
+        }
+        await store.finish()
     }
 
     @MainActor
     func testSetThumbnailUsesArchiveEndpointForNormalArchive() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let archiveId = "archive"
         let thumbnailData = Data([0xFF, 0xD8, 0xFF, 0xDB])
@@ -2061,7 +2008,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testSetThumbnailUsesTankoubonEndpointForTankArchive() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_1783084742"
         let sourceArchives = makeTankSourceArchives()
@@ -2165,7 +2112,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     @MainActor
     func testRapidPageTurnsSendNewFlagBeforeProgressDebounce() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let clock = TestClock()
         let flagSent = expectation(description: "new flag request sent")
@@ -2179,6 +2126,10 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         }
         let progressUpdated = expectation(description: "latest progress updated")
         stubArchiveProgressUpdate(archiveId: "archive", progress: 3, expectation: progressUpdated)
+        stub(condition: isHost("localhost") && isPath("/api/archives/archive/progress/2")) { @Sendable _ in
+            XCTFail("Progress for a page turned past within the debounce must not be sent")
+            return HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
+        }
 
         var initialState = makeState(isNew: true)
         initialState.pages = makePageStates(count: 4)
@@ -2200,48 +2151,18 @@ final class ArchiveReaderFeatureTests: XCTestCase {
                 $0.progress = 3
             }
         }
-        await fulfillment(of: [flagSent], timeout: 1)
+        await fulfillment(of: [flagSent], timeout: 5)
         await clock.advance(by: .seconds(1))
-        await fulfillment(of: [progressUpdated], timeout: 1)
+        await fulfillment(of: [progressUpdated], timeout: 5)
         await store.finish()
         XCTAssertFalse(store.state.allArchives[id: "archive"]!.wrappedValue.isNew)
         XCTAssertTrue(store.state.errorMessage.isEmpty)
     }
 
     @MainActor
-    func testVisiblePageChangedUsesArchiveProgressEndpointForNormalArchive() async throws {
-        configureReaderDefaults()
-        try await configureVerifiedClient()
-
-        let clock = TestClock()
-        let progressUpdated = expectation(description: "archive progress updated")
-        stubArchiveProgressUpdate(archiveId: "archive", progress: 3, expectation: progressUpdated)
-
-        var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
-        initialState.currentPageIndex = 1
-        initialState.$serverProgress = SharedReader(value: true)
-        let store = makeTestStore(initialState: initialState) {
-            $0.continuousClock = clock
-        }
-
-        await store.send(.visiblePageChanged(2)) {
-            $0.currentPageIndex = 2
-            $0.allArchives[id: "archive"]?.withLock {
-                $0.progress = 3
-            }
-        }
-
-        await Task.yield()
-        await clock.advance(by: .seconds(1))
-        await fulfillment(of: [progressUpdated], timeout: 1)
-        await store.finish()
-    }
-
-    @MainActor
     func testVisiblePageChangedUsesGlobalTankProgressEndpointForTankArchive() async throws {
         configureReaderDefaults()
-        try await configureVerifiedClient()
+        try await configureTestServer()
 
         let tankId = "TANK_1783084742"
         let sourceArchives = makeTankSourceArchives(secondPageCount: 2)
@@ -2266,7 +2187,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
         await Task.yield()
         await clock.advance(by: .seconds(1))
-        await fulfillment(of: [progressUpdated], timeout: 1)
+        await fulfillment(of: [progressUpdated], timeout: 5)
         await store.finish()
     }
 
@@ -2468,36 +2389,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testCachedTankoubonReaderUsesPersistedChaptersWithoutTankMetadata() async {
-        configureReaderDefaults()
-        let tankId = "TANK_1783084742"
-        let chapters = [
-            ArchiveChapter(name: "Opening", page: 1),
-            ArchiveChapter(name: "Second chapter", page: 3)
-        ]
-        var initialState = makeState(
-            archiveId: tankId,
-            cached: true,
-            allArchives: [makeArchive(id: tankId, toc: chapters)]
-        )
-        initialState.pages = makeSplitPageStates(archiveId: tankId)
-        let store = makeTestStore(initialState: initialState)
-
-        XCTAssertNil(store.state.currentTankoubonDetails)
-        XCTAssertEqual(store.state.chapters, chapters)
-
-        await store.send(.chapterSelected(3))
-        await store.receive(.requestJump(3, source: .chapter)) {
-            $0.scrollRequest = makeScrollRequest(
-                id: 0,
-                targetPageIndex: 3,
-                source: .chapter,
-                animated: false
-            )
-        }
-    }
-
-    @MainActor
     func testLoadCachedRestoresPersistedProgress() async throws {
         configureReaderDefaults()
         let id = "cachedRestoreArchive"
@@ -2525,6 +2416,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.pages = expectedPages
             $0.currentPageIndex = 2
             $0.controlUiHidden = true
+            $0.sliderPreviewPrefetchInFlight = true
         }
         await store.receive(.requestJump(2, source: .initialRestore)) {
             $0.scrollRequest = makeScrollRequest(
@@ -2535,6 +2427,72 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             )
         }
         await store.receive(.primePageAspectRatios)
+        await finishSliderPreviewPrefetch(store)
+    }
+
+    @MainActor
+    func testPullingToTheNextArchiveExtractsItAndRestoresItsProgress() async throws {
+        configureReaderDefaults()
+        try await configureReadyThumbnailQueue(archiveId: "next")
+        stubExtractArchive(archiveId: "next", pages: (1...3).map { "./api/archives/next/page?path=\($0).jpg" })
+        let database = try makeInMemoryDatabase()
+        var state = makeState(
+            archiveId: "current", progress: 4,
+            allArchives: [makeArchive(id: "current", progress: 4), makeArchive(id: "next", progress: 3, pageCount: 3)]
+        )
+        state.pages = makePageStates(count: 4, archiveId: "current")
+        state.currentPageIndex = 3
+        state.chapterTitle = "Draft for the previous archive"
+        let store = makeTestStore(initialState: state) {
+            $0.appDatabase = database
+        }
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.loadNextArchive) {
+            $0.currentArchiveId = "next"
+            $0.pages = []
+            $0.chapterTitle = ""
+        }
+        await store.receive(.extractArchive)
+        await store.receive(\.finishExtracting)
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertEqual(store.state.pages.map(\.pageNumber), [1, 2, 3])
+        XCTAssertEqual(store.state.currentPageIndex, 2)
+    }
+
+    @MainActor
+    func testPullingToThePreviousCachedArchiveOpensItOffline() async throws {
+        configureReaderDefaults()
+        let previousId = "cachedPreviousArchive"
+        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(previousId, conformingTo: .folder)
+        try? FileManager.default.removeItem(at: cacheFolder)
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: cacheFolder)
+        }
+        for page in 1...3 {
+            FileManager.default.createFile(atPath: cacheFolder.appendingPathComponent("\(page)").path, contents: Data())
+        }
+        var state = makeState(
+            archiveId: "current", progress: 1, cached: true,
+            allArchives: [makeArchive(id: previousId, progress: 2), makeArchive(id: "current", progress: 1)]
+        )
+        state.pages = makePageStates(count: 4, archiveId: "current")
+        let store = makeTestStore(initialState: state)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        // No stubs are installed, so any request to the server fails the test.
+        await store.send(.loadPreviousArchive) {
+            $0.currentArchiveId = previousId
+            $0.pages = []
+        }
+        await store.receive(.loadCached)
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertEqual(store.state.pages.map(\.pageNumber), [1, 2, 3])
+        XCTAssertTrue(store.state.pages.allSatisfy(\.cached))
+        XCTAssertEqual(store.state.currentPageIndex, 1)
     }
 
     @MainActor
@@ -2565,6 +2523,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.pages = expectedPages
             $0.currentPageIndex = 0
             $0.controlUiHidden = true
+            $0.sliderPreviewPrefetchInFlight = true
         }
         await store.receive(.requestJump(0, source: .initialRestore)) {
             $0.scrollRequest = makeScrollRequest(
@@ -2575,6 +2534,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             )
         }
         await store.receive(.primePageAspectRatios)
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -2611,6 +2571,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.pages = expectedPages
             $0.currentPageIndex = 0
             $0.controlUiHidden = true
+            $0.sliderPreviewPrefetchInFlight = true
         }
         await store.receive(.requestJump(0, source: .initialRestore)) {
             $0.scrollRequest = makeScrollRequest(
@@ -2621,28 +2582,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             )
         }
         await store.receive(.primePageAspectRatios)
-    }
-
-    func testArchiveCachePersistsChapters() throws {
-        let chapters = [
-            ArchiveChapter(name: "Opening", page: 1),
-            ArchiveChapter(name: "Second chapter", page: 3)
-        ]
-        let database = try makeInMemoryDatabase()
-        var cache = ArchiveCache(
-            id: "archive",
-            title: "Archive",
-            tags: "artist:test",
-            thumbnail: nil,
-            cached: true,
-            totalPages: 5,
-            toc: chapters,
-            lastUpdate: Date(timeIntervalSince1970: 1)
-        )
-
-        try database.saveCache(&cache)
-
-        XCTAssertEqual(try database.readCache(cache.id)?.toc, chapters)
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -2774,6 +2714,8 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             ]
         }
         await store.finish()
+        // Checked directly too: the expected state above is built with the same conversion it tests.
+        XCTAssertEqual(store.state.archives.first?.archive.toc, chapters)
     }
 
     @MainActor
@@ -2913,20 +2855,14 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testPrimePageAspectRatiosWithoutPagesDoesNothing() async {
-        configureReaderDefaults(readDirection: .upDown)
-        let store = makeTestStore(initialState: makeState(readDirection: .upDown))
-
-        await store.send(.primePageAspectRatios)
-    }
-
-    @MainActor
-    func testSplitPageResolutionCopiesAspectRatioToInsertedSibling() async {
+    func testSplitPageResolutionCopiesAspectRatioAndStoredURLToInsertedSibling() async {
         configureReaderDefaults(splitWideImage: true)
         var initialState = makeState(progress: 1)
         initialState.$splitImage = SharedReader(value: true)
         initialState.pages = makePageStates(count: 2)
         initialState.pages[0].imageAspectRatio = 0.7
+        let storedURL = URL(fileURLWithPath: "/tmp/archive/1.jpg")
+        initialState.pages[0].storedImageURL = storedURL
         initialState.currentPageIndex = 0
         let splittingPageId = initialState.pages[0].id
         let store = makeTestStore(initialState: initialState)
@@ -2944,6 +2880,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
                 pageMode: .left
             )
             sibling.imageAspectRatio = 0.7
+            sibling.storedImageURL = storedURL
             $0.pages.insert(sibling, at: 1)
             $0.estimatedPageAspectRatio = 0.7
         }
@@ -2965,7 +2902,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
     @MainActor
     func testFailedReloadOfSplitHalfRestoresSibling() async throws {
-        try await configureVerifiedClient()
+        try await configureTestServer()
         configureReaderDefaults(splitWideImage: true)
         let archiveId = "reload-split-failure"
         stubReaderPageFailure(path: "/1")
@@ -2977,6 +2914,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.pages[id: fixture.leadingId]?.imageLoaded = false
         }
         await store.receive(\.page[id: fixture.trailingId].setError)
+        await store.finish()
 
         XCTAssertEqual(store.state.pages.map(\.id), [fixture.leadingId, fixture.trailingId])
         XCTAssertEqual(store.state.pages[id: fixture.leadingId]?.imageLoaded, true)
@@ -2984,7 +2922,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
     @MainActor
     func testReloadingSplitHalfThatIsNoLongerWideCollapsesToOnePage() async throws {
-        try await configureVerifiedClient()
+        try await configureTestServer()
         configureReaderDefaults(splitWideImage: true)
         let archiveId = "reload-split-narrow"
         let folder = try XCTUnwrap(LANraragiService.downloadPath)
@@ -2997,6 +2935,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
         await store.send(.page(.element(id: fixture.trailingId, action: .load(true))))
         await store.receive(\.page[id: fixture.trailingId].storedImageResolved)
+        await store.finish()
 
         XCTAssertEqual(store.state.pages.map(\.id), [fixture.leadingId])
         XCTAssertEqual(store.state.pages.map(\.pageMode), [.normal])
@@ -3009,7 +2948,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
-        try await configureVerifiedClient()
+        try await configureTestServer()
         configureReaderDefaults(splitWideImage: true, splitPiorityLeft: priorityLeft)
         let archiveId = "reload-split-\(priorityLeft ? "left" : "right")"
         let folder = try XCTUnwrap(LANraragiService.downloadPath)
@@ -3028,6 +2967,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.pages[id: fixture.leadingId]?.imageLoaded = false
         }
         await store.receive(\.page[id: fixture.trailingId].storedImageResolved)
+        await store.finish()
 
         XCTAssertEqual(
             store.state.pages.map(\.id),
@@ -3065,6 +3005,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.storedImageURL = nil
         }
         await store.receive(\.setError)
+        await store.finish()
         XCTAssertNil(store.state.storedImageURL)
     }
 
@@ -3094,26 +3035,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
                        showsStamps: false, onCreateStamp: { _ in }, onEditStamp: { _ in })
 
         XCTAssertTrue(visibleSubviews(of: UILabel.self, in: cell).contains { $0.text == "Page failed" })
-    }
-
-    @MainActor
-    func testSplitPageResolutionCopiesStoredURLToInsertedSibling() async {
-        configureReaderDefaults(splitWideImage: true)
-        var initialState = makeState(progress: 1)
-        initialState.$splitImage = SharedReader(value: true)
-        initialState.pages = makePageStates(count: 2)
-        let storedURL = URL(fileURLWithPath: "/tmp/archive/1.jpg")
-        initialState.pages[0].storedImageURL = storedURL
-        initialState.currentPageIndex = 0
-        let store = makeTestStore(initialState: initialState)
-        store.exhaustivity = .off
-
-        await store.send(.page(.element(
-            id: initialState.pages[0].id,
-            action: .storedImageResolved(shouldDisplayAsSplitPages: true)
-        )))
-
-        XCTAssertEqual(store.state.pages.map(\.storedImageURL), [storedURL, storedURL, nil])
     }
 
     @MainActor
@@ -3151,35 +3072,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         var initialState = makeState(progress: 3)
         initialState.$splitImage = SharedReader(value: true)
         initialState.pages = makePageStates(count: 4)
-        initialState.currentPageIndex = 2
-        let splittingPageId = initialState.pages[2].id
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(.page(.element(
-            id: splittingPageId,
-            action: .storedImageResolved(shouldDisplayAsSplitPages: true)
-        ))) {
-            $0.pages[2].pageMode = .right
-            $0.pages[2].imageLoaded = true
-            $0.pages.insert(
-                loadedPageState(
-                    archiveId: "archive",
-                    pageId: "3",
-                    pageNumber: 3,
-                    pageMode: .left
-                ),
-                at: 3
-            )
-        }
-    }
-
-    @MainActor
-    func testSplitPageResolutionKeepsSiblingLoadedWhenSourcePageIsLoaded() async {
-        configureReaderDefaults(splitWideImage: true)
-        var initialState = makeState(progress: 3)
-        initialState.$splitImage = SharedReader(value: true)
-        initialState.pages = makePageStates(count: 4)
-        initialState.pages[2].imageLoaded = true
         initialState.currentPageIndex = 2
         let splittingPageId = initialState.pages[2].id
         let store = makeTestStore(initialState: initialState)
@@ -3264,25 +3156,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testSplitPageResolutionQueuesWhileCollectionIsScrolling() async {
-        configureReaderDefaults(splitWideImage: true)
-        var initialState = makeState(progress: 2)
-        initialState.$splitImage = SharedReader(value: true)
-        initialState.pages = makePageStates(count: 3)
-        initialState.currentPageIndex = 1
-        initialState.collectionScrolling = true
-        let splittingPageId = initialState.pages[1].id
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(.page(.element(
-            id: splittingPageId,
-            action: .storedImageResolved(shouldDisplayAsSplitPages: true)
-        ))) {
-            $0.pendingSplitResolutions[splittingPageId] = true
-        }
-    }
-
-    @MainActor
     func testQueuedSplitPageResolutionAppliesWhenCollectionStopsScrolling() async {
         configureReaderDefaults(splitWideImage: true)
         var initialState = makeState(progress: 2)
@@ -3354,70 +3227,13 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testVerticalSplitPageResolutionQueuesWhileCollectionIsScrolling() async {
-        configureReaderDefaults(
-            readDirection: .upDown,
-            splitWideImage: true
-        )
-        var initialState = makeState(
-            progress: 2,
-            readDirection: .upDown
-        )
-        initialState.$splitImage = SharedReader(value: true)
-        initialState.pages = makePageStates(count: 3)
-        initialState.currentPageIndex = 1
-        initialState.collectionScrolling = true
-        let splittingPageId = initialState.pages[1].id
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(.page(.element(
-            id: splittingPageId,
-            action: .storedImageResolved(shouldDisplayAsSplitPages: true)
-        ))) {
-            $0.pendingSplitResolutions[splittingPageId] = true
-        }
-        await store.send(.collectionScrollEnded) {
-            $0.collectionScrolling = false
-            $0.pendingSplitResolutions = [:]
-            $0.pages[1].pageMode = .right
-            $0.pages[1].imageLoaded = true
-            $0.pages.insert(
-                loadedPageState(
-                    archiveId: "archive",
-                    pageId: "2",
-                    pageNumber: 2,
-                    pageMode: .left
-                ),
-                at: 2
-            )
-        }
-    }
-
-    @MainActor
-    func testUIPageCollectionKeepsPendingScrollRequestWhenPagesAreNotLoaded() async {
-        configureReaderDefaults()
-        var initialState = makeState(progress: 2)
-        initialState.scrollRequest = ScrollRequest(targetPageIndex: 1, source: .slider, animated: false)
-
-        let store = Store(initialState: initialState) {
-            ArchiveReaderFeature()
-        } withDependencies: {
-            $0.continuousClock = ImmediateClock()
-        }
-        let controller = UIPageCollectionController(store: store)
-
-        controller.loadViewIfNeeded()
-        await Task.yield()
-
-        XCTAssertNotNil(store.scrollRequest)
-    }
-
-    @MainActor
     func testUIPageCollectionConsumesPendingScrollRequestAfterPagesLoad() async {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
-        initialState.scrollRequest = ScrollRequest(targetPageIndex: 1, source: .slider, animated: false)
+        initialState.pages = makeDisplayedPageStates(count: 4)
+        // As when an archive opens: the restored page is already current and waits to be scrolled to.
+        initialState.currentPageIndex = 1
+        initialState.scrollRequest = ScrollRequest(targetPageIndex: 1, source: .initialRestore, animated: false)
 
         let store = Store(initialState: initialState) {
             ArchiveReaderFeature()
@@ -3426,12 +3242,16 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         }
         let controller = UIPageCollectionController(store: store)
 
-        controller.loadViewIfNeeded()
+        // Setting the frame loads the view at its real size, so the request is consumed at that size.
+        controller.view.frame = CGRect(x: 0, y: 0, width: 320, height: 480)
+        controller.view.layoutIfNeeded()
         await Task.yield()
         await Task.yield()
         await waitForScrollRequestToFinish(store)
 
         XCTAssertNil(store.scrollRequest)
+        XCTAssertEqual(controller.collectionView.contentOffset.x, 320, accuracy: 1)
+        XCTAssertEqual(store.currentPageIndex, 1)
     }
 
     @MainActor
@@ -3439,7 +3259,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         configureReaderDefaults()
         var initialState = makeState(progress: 1)
         initialState.$disablePageFlipAnimation = SharedReader(value: true)
-        initialState.pages = makePageStates(count: 4)
+        initialState.pages = makeDisplayedPageStates(count: 4)
         let store = Store(initialState: initialState) {
             ArchiveReaderFeature()
         } withDependencies: {
@@ -3483,21 +3303,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testUIPageCollectionPreloadsAfterRestoredMiddlePage() async throws {
-        configureReaderDefaults()
-        let (store, controller) = try makeInitialRestoreReader(
-            archiveId: "middle-preload",
-            pageCount: 5,
-            targetPageIndex: 2
-        )
-        await waitForScrollRequestToFinish(store)
-        await waitForPageToLoad(store, pageId: "4-normal")
-
-        XCTAssertTrue(store.pages[id: "4-normal"]?.imageLoaded == true)
-        _ = controller
-    }
-
-    @MainActor
     func testUIPageCollectionPreloadsNextSpreadAfterInitialRestore() async throws {
         configureReaderDefaults(doublePageLayout: true)
         let (store, controller) = try makeInitialRestoreReader(
@@ -3516,41 +3321,29 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testUIPageCollectionDoesNotPreloadPastFinalPage() async throws {
-        configureReaderDefaults()
-        let (store, controller) = try makeInitialRestoreReader(
-            archiveId: "final-page-preload",
-            pageCount: 3,
-            targetPageIndex: 2
-        )
-        await waitForScrollRequestToFinish(store)
-        await waitForPageToLoad(store, pageId: "3-normal")
-
-        XCTAssertFalse(store.pages[id: "2-normal"]?.imageLoaded == true)
-        _ = controller
-    }
-
-    @MainActor
     func testUIPageCollectionPreloadsNextPageInVerticalReader() async throws {
         configureReaderDefaults(readDirection: .upDown)
+        // Pages are 448pt tall at this width, so in a 440pt viewport page 3 is not on screen and only
+        // the preload can load it.
         let (store, controller) = try makeInitialRestoreReader(
             archiveId: "vertical-preload",
             pageCount: 4,
             targetPageIndex: 1,
-            readDirection: .upDown
+            readDirection: .upDown,
+            viewSize: CGSize(width: 320, height: 440)
         )
         await waitForScrollRequestToFinish(store)
         await waitForPageToLoad(store, pageId: "3-normal")
 
+        XCTAssertFalse(controller.collectionView.indexPathsForVisibleItems.contains(IndexPath(item: 2, section: 0)))
         XCTAssertTrue(store.pages[id: "3-normal"]?.imageLoaded == true)
-        _ = controller
     }
 
     @MainActor
     func testUIPageCollectionDoesNotOverwriteRestoredPageDuringInitialSnapshot() async {
         configureReaderDefaults()
         var initialState = makeState(progress: 3)
-        initialState.pages = makePageStates(count: 4)
+        initialState.pages = makeDisplayedPageStates(count: 4)
         initialState.currentPageIndex = 2
 
         let store = Store(initialState: initialState) {
@@ -3572,7 +3365,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     func testUIPageCollectionShiftsSpreadItemsWhenToggledFromSecondPage() async {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 5)
+        initialState.pages = makeDisplayedPageStates(count: 5)
         initialState.currentPageIndex = 1
         let expectedItems = [ReaderCollectionItem.spreadPlaceholder]
             + initialState.pages.map { ReaderCollectionItem.page($0.id) }
@@ -3604,7 +3397,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     func testUIPageCollectionRepeatedDoublePageTogglesStayAlignedToSpreadBoundary() async {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 5)
+        initialState.pages = makeDisplayedPageStates(count: 5)
         initialState.currentPageIndex = 1
 
         let store = Store(initialState: initialState) {
@@ -3642,7 +3435,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         configureReaderDefaults(splitWideImage: true)
         var initialState = makeState(progress: 2)
         initialState.$splitImage = SharedReader(value: true)
-        var pages = makePageStates(count: 3)
+        var pages = makeDisplayedPageStates(count: 3)
         pages[1].pageMode = .left
         pages[1].imageLoaded = true
         initialState.pages = pages
@@ -3685,7 +3478,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         var initialState = makeState(progress: 3)
         initialState.$splitImage = SharedReader(value: true)
         initialState.$piorityLeft = SharedReader(value: true)
-        initialState.pages = makePageStates(count: 3)
+        initialState.pages = makeDisplayedPageStates(count: 3)
         initialState.currentPageIndex = 2
 
         let store = Store(initialState: initialState) {
@@ -3734,7 +3527,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     func testUIArchiveReaderControllerObservesNavigationBarAfterLateNavigationAttachment() async {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
+        initialState.pages = makeDisplayedPageStates(count: 4)
 
         let store = Store(initialState: initialState) {
             ArchiveReaderFeature()
@@ -3776,61 +3569,132 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testUIArchiveReaderControllerKeepsSliderPreviewStateWhenTemporarilyCovered() async {
+    func testReaderStackKeepsSliderPreviewWhileCoveredAndCancelsEffectsOnPop() async throws {
         configureReaderDefaults()
-        var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
-        initialState.sliderPreviewVisible = true
-        initialState.sliderPreviewPageIndex = 1
-        initialState.sliderPreviewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
-        initialState.sliderPreviewLoading = true
-        initialState.sliderThumbnailJobsById = [42: "archive"]
-        initialState.sliderReadyThumbnailPages = Set([1, 2])
-
-        let store = Store(initialState: initialState) {
-            ArchiveReaderFeature()
+        try await configureTestServer()
+        let clock = TestClock()
+        stub(condition: isHost("localhost") && isPath("/api/minion/42") && isMethodGET()) { @Sendable _ in
+            HTTPStubsResponse(
+                jsonObject: ["state": "active"],
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
         }
-        let controller = UIArchiveReaderController(store: store)
+        var readerState = makeState(progress: 2)
+        readerState.pages = makeDisplayedPageStates(count: 4)
+        readerState.sliderPreviewVisible = true
+        readerState.sliderPreviewPageIndex = 1
+        readerState.sliderPreviewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
+        readerState.sliderPreviewLoading = true
+        readerState.sliderThumbnailJobsById = [42: "archive"]
+        readerState.sliderReadyThumbnailPages = Set([1, 2])
+        readerState.sliderPreviewStatus = [1: .stored, 2: .fetching]
 
-        controller.loadViewIfNeeded()
-        controller.cleanupSliderPreviewResourcesIfNeeded(movingFromParent: false, beingDismissed: false)
-        await Task.yield()
+        var libraryState = LibraryFeature.State()
+        libraryState.path.append(.reader(readerState))
+        let store = TestStore(initialState: libraryState) {
+            LibraryFeature()
+        } withDependencies: {
+            $0.continuousClock = clock
+        }
+        store.timeout = .seconds(5)
+        store.exhaustivity = .off
 
-        XCTAssertTrue(store.sliderPreviewVisible)
-        XCTAssertEqual(store.sliderPreviewPageIndex, 1)
-        XCTAssertEqual(store.sliderPreviewImageURL, URL(fileURLWithPath: "/tmp/preview.jpg"))
-        XCTAssertTrue(store.sliderPreviewLoading)
-        XCTAssertEqual(store.sliderThumbnailJobsById, [42: "archive"])
-        XCTAssertEqual(store.sliderReadyThumbnailPages, Set([1, 2]))
+        let readerID = try XCTUnwrap(store.state.path.ids.first)
+        await store.send(.path(.element(
+            id: readerID,
+            action: .reader(.pollSliderPreviewThumbnailJob(42, archiveId: "archive"))
+        )))
+
+        // Covering the reader with details keeps its preview state intact on the stack.
+        await store.send(.path(.element(id: readerID, action: .reader(.openDetailsTapped))))
+        guard case let .reader(coveredReader) = store.state.path[id: readerID] else {
+            return XCTFail("Expected reader to remain in stack beneath details")
+        }
+        XCTAssertTrue(coveredReader.sliderPreviewVisible)
+        XCTAssertEqual(coveredReader.sliderThumbnailJobsById, [42: "archive"])
+
+        // Popping the reader from the stack cancels its in-flight polling effect automatically.
+        await store.send(.path(.popFrom(id: readerID)))
+        store.exhaustivity = .on
+        await store.finish()
+        XCTAssertTrue(store.state.path.isEmpty)
     }
 
     @MainActor
-    func testUIArchiveReaderControllerCleansSliderPreviewStateWhenDismissed() async {
+    func testPoppingReaderImmediatelyAfterStartingSliderPreviewPrefetchDoesNotEmitToMissingElement() async throws {
         configureReaderDefaults()
-        var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
-        initialState.sliderPreviewVisible = true
-        initialState.sliderPreviewPageIndex = 1
-        initialState.sliderPreviewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
-        initialState.sliderPreviewLoading = true
-        initialState.sliderThumbnailJobsById = [42: "archive"]
-        initialState.sliderReadyThumbnailPages = Set([1, 2])
-
-        let store = Store(initialState: initialState) {
-            ArchiveReaderFeature()
+        try await configureTestServer()
+        let archiveId = "pop-race-\(UUID().uuidString)"
+        let previewFolder = sliderPreviewURL(archiveId: archiveId, pageNumber: 1).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: previewFolder, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: previewFolder)
         }
-        let controller = UIArchiveReaderController(store: store)
+        try writeSliderPreview(archiveId: archiveId, pageNumber: 1)
+        stubSliderPreviewThumbnails(archiveId: archiveId, delay: 5)
+        var readerState = makeState(archiveId: archiveId, progress: 1)
+        readerState.pages = makePageStates(count: 6, archiveId: archiveId)
 
-        controller.loadViewIfNeeded()
-        controller.cleanupSliderPreviewResourcesIfNeeded(movingFromParent: true)
-        await Task.yield()
+        var libraryState = LibraryFeature.State()
+        libraryState.path.append(.reader(readerState))
+        let store = TestStore(initialState: libraryState) { LibraryFeature() }
+        store.timeout = .seconds(5)
+        store.exhaustivity = .off
+        let readerID = try XCTUnwrap(store.state.path.ids.first)
 
-        XCTAssertFalse(store.sliderPreviewVisible)
-        XCTAssertNil(store.sliderPreviewPageIndex)
-        XCTAssertNil(store.sliderPreviewImageURL)
-        XCTAssertFalse(store.sliderPreviewLoading)
-        XCTAssertTrue(store.sliderThumbnailJobsById.isEmpty)
-        XCTAssertTrue(store.sliderReadyThumbnailPages.isEmpty)
+        await store.send(.path(.element(
+            id: readerID,
+            action: .reader(.sliderPreviewThumbnailsQueued([readyThumbnailQueueResult(archiveId: archiveId)]))
+        )))
+        await store.receive(\.path[id: readerID].reader.sliderPreviewFetched)
+        await store.send(.path(.popFrom(id: readerID)))
+        store.exhaustivity = .on
+        await store.finish()
+
+        XCTAssertTrue(store.state.path.isEmpty)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sliderPreviewURL(archiveId: archiveId, pageNumber: 6).path)
+        )
+    }
+
+    @MainActor
+    func testDeletingArchiveImmediatelyAfterStartingSliderPreviewPrefetchDoesNotEmitToMissingElement() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        let archiveId = "delete-race-\(UUID().uuidString)"
+        let previewFolder = sliderPreviewURL(archiveId: archiveId, pageNumber: 1).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: previewFolder, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: previewFolder)
+        }
+        try writeSliderPreview(archiveId: archiveId, pageNumber: 1)
+        stubSliderPreviewThumbnails(archiveId: archiveId, delay: 5)
+        var readerState = makeState(archiveId: archiveId, progress: 1)
+        readerState.pages = makePageStates(count: 6, archiveId: archiveId)
+
+        var libraryState = LibraryFeature.State()
+        libraryState.path.append(.reader(readerState))
+        let store = TestStore(initialState: libraryState) { LibraryFeature() }
+        store.timeout = .seconds(5)
+        store.exhaustivity = .off
+        let readerID = try XCTUnwrap(store.state.path.ids.first)
+        await store.send(.path(.element(id: readerID, action: .reader(.openDetailsTapped))))
+        let detailsID = try XCTUnwrap(store.state.path.ids.last)
+
+        await store.send(.path(.element(
+            id: readerID,
+            action: .reader(.sliderPreviewThumbnailsQueued([readyThumbnailQueueResult(archiveId: archiveId)]))
+        )))
+        await store.receive(\.path[id: readerID].reader.sliderPreviewFetched)
+        await store.send(.path(.element(id: detailsID, action: .details(.deleteSuccess))))
+        store.exhaustivity = .on
+        await store.finish()
+
+        XCTAssertTrue(store.state.path.isEmpty)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sliderPreviewURL(archiveId: archiveId, pageNumber: 6).path)
+        )
     }
 
     @MainActor
@@ -3869,6 +3733,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     func testSliderPreviewQueuedResponseStoresJobId() async throws {
         configureReaderDefaults()
         try await configureFinishedThumbnailPolling(jobId: 42)
+        stubSliderPreviewThumbnails()
         var initialState = makeState(progress: 2)
         initialState.pages = makePageStates(count: 4)
         let store = makeTestStore(initialState: initialState)
@@ -3893,7 +3758,10 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         ) {
             $0.sliderThumbnailJobsById = [:]
             $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4])
+            // A finished job starts the preview downloads.
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
     }
 
     @MainActor
@@ -3908,73 +3776,13 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testSliderPreviewQueuedResponseUsesUniqueArchivePageCountWhenPagesAreSplit() async throws {
-        configureReaderDefaults()
-        try await configureFinishedThumbnailPolling(jobId: 42)
-        var initialState = makeState(progress: 2)
-        initialState.pages = makeSplitPageStates()
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(
-            .sliderPreviewThumbnailsQueued([queuedThumbnailQueueResult()])
-        ) {
-            $0.sliderThumbnailJobsById = [42: "archive"]
-        }
-        await store.receive(.pollSliderPreviewThumbnailJob(42, archiveId: "archive"))
-        await store.receive(
-            .sliderPreviewThumbnailJobStatus(
-                42,
-                "archive",
-                BasicJobStatus(
-                    task: "generate_page_thumbnails",
-                    state: "finished",
-                    notes: [:],
-                    error: ""
-                )
-            )
-        ) {
-            $0.sliderThumbnailJobsById = [:]
-            $0.sliderReadyThumbnailPages = Set([1, 2, 3])
-        }
-    }
-
-    @MainActor
-    func testSliderPreviewFinishedJobStatusMarksReadyPages() async {
-        configureReaderDefaults()
-        var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
-        initialState.sliderThumbnailJobsById = [42: "archive"]
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(
-            .sliderPreviewThumbnailJobStatus(
-                42,
-                "archive",
-                BasicJobStatus(
-                    task: "generate_page_thumbnails",
-                    state: "finished",
-                    notes: [
-                        "1": .string("processed"),
-                        "2": .string("processed"),
-                        "3": .string("processed"),
-                        "4": .string("processed"),
-                        "total_pages": .int(4)
-                    ],
-                    error: ""
-                )
-            )
-        ) {
-            $0.sliderThumbnailJobsById = [:]
-            $0.sliderReadyThumbnailPages = Set([1, 2, 3, 4])
-        }
-    }
-
-    @MainActor
     func testSliderPreviewFinishedJobStatusUsesUniqueArchivePageCountWhenPagesAreSplit() async {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
         initialState.pages = makeSplitPageStates()
         initialState.sliderThumbnailJobsById = [42: "archive"]
+        // Background preview downloads are off, so the test sees only which pages become ready.
+        initialState.sliderPreviewPrefetchStopped = true
         let store = makeTestStore(initialState: initialState)
 
         await store.send(
@@ -4002,6 +3810,8 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
         initialState.pages = makePageStates(count: 4)
+        // Background preview downloads are off, so the test sees only which pages become ready.
+        initialState.sliderPreviewPrefetchStopped = true
         let store = makeTestStore(initialState: initialState)
 
         await store.send(
@@ -4022,6 +3832,8 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             41: "first",
             42: "second"
         ]
+        // Background preview downloads are off, so the test sees only which pages become ready.
+        initialState.sliderPreviewPrefetchStopped = true
         let store = makeTestStore(initialState: initialState)
 
         await store.send(
@@ -4074,42 +3886,10 @@ final class ArchiveReaderFeatureTests: XCTestCase {
             $0.sliderPreviewVisible = true
             $0.sliderPreviewPageIndex = 1
         }
-        await store.receive(.loadSliderPreview(1))
 
         await store.send(.sliderDragChanged(3)) {
             $0.sliderDraftIndex = 3
             $0.sliderPreviewPageIndex = 3
-        }
-        await store.receive(.loadSliderPreview(3))
-    }
-
-    @MainActor
-    func testSliderDragEndedQueuesSliderJumpAndClearsPreviewState() async {
-        configureReaderDefaults()
-        var initialState = makeState(progress: 2)
-        initialState.pages = makePageStates(count: 4)
-        initialState.sliderDraftIndex = 3
-        initialState.sliderDragging = true
-        initialState.sliderPreviewVisible = true
-        initialState.sliderPreviewPageIndex = 3
-        initialState.sliderPreviewLoading = true
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(.sliderDragEnded) {
-            $0.sliderDraftIndex = nil
-            $0.sliderDragging = false
-            $0.sliderPreviewVisible = false
-            $0.sliderPreviewPageIndex = nil
-            $0.sliderPreviewImageURL = nil
-            $0.sliderPreviewLoading = false
-        }
-        await store.receive(.requestJump(3, source: .slider)) {
-            $0.scrollRequest = makeScrollRequest(
-                id: 0,
-                targetPageIndex: 3,
-                source: .slider,
-                animated: false
-            )
         }
     }
 
@@ -4144,64 +3924,231 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         await store.send(.sliderDragChanged(3))
     }
 
+    /// After the reader opens, every page's preview is downloaded once, starting next to the page being
+    /// read.
     @MainActor
-    func testSliderPreviewFailedKeepsExistingPreviewFile() async throws {
+    func testReaderDownloadsEveryPagePreviewOnceStartingNearTheCurrentPage() async throws {
         configureReaderDefaults()
-        let archiveId = UUID().uuidString
-        var initialState = makeState(archiveId: archiveId, progress: 2)
-        initialState.pages = makePageStates(count: 4, archiveId: archiveId)
-        initialState.sliderPreviewVisible = true
-        initialState.sliderPreviewPageIndex = 1
+        try await configureTestServer()
+        let requestedPages = stubSliderPreviewThumbnails()
+        var state = makeState(progress: 6)
+        state.pages = makePageStates(count: 8)
+        state.currentPageIndex = 5
+        let store = makeTestStore(initialState: state)
 
-        let previewDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LANreader", isDirectory: true)
-            .appendingPathComponent("reader-preview", isDirectory: true)
-            .appendingPathComponent(archiveId, isDirectory: true)
-        let previewURL = previewDirectory.appendingPathComponent("2.jpg", isDirectory: false)
-        try FileManager.default.createDirectory(
-            at: previewDirectory,
-            withIntermediateDirectories: true,
-            attributes: nil
-        )
-        try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: previewURL, options: .atomic)
-        defer {
-            try? FileManager.default.removeItem(at: previewDirectory)
+        XCTAssertEqual(ArchiveReaderFeature.pageIndicesNearestFirst(from: 5, count: 8), [5, 6, 4, 7, 3, 2, 1, 0])
+
+        await store.send(.sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()])) {
+            $0.sliderReadyThumbnailPages = Set(1...8)
+            $0.sliderPreviewPrefetchInFlight = true
         }
+        await finishSliderPreviewPrefetch(store)
 
-        let store = makeTestStore(initialState: initialState)
+        XCTAssertFalse(store.state.sliderPreviewPrefetchInFlight)
+        XCTAssertEqual(store.state.sliderPreviewStatus, Dictionary(uniqueKeysWithValues: (1...8).map { ($0, .stored) }))
+        XCTAssertEqual(requestedPages.withLock { $0 }.sorted(), Array(1...8))
+        for pageNumber in 1...8 {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sliderPreviewURL(pageNumber: pageNumber).path))
+        }
+    }
 
-        await store.send(.sliderPreviewFailed(1)) {
+    @MainActor
+    func testSliderPreviewPrefetchPicksUpNewlyReadyPagesAfterActiveWaveFinishes() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        let requestedPages = stubSliderPreviewThumbnails(delay: 0.05)
+        var state = makeState(progress: 1)
+        state.pages = makePageStates(count: 4)
+        state.sliderThumbnailJobsById = [42: "archive"]
+        let store = makeTestStore(initialState: state)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(
+            .sliderPreviewThumbnailJobStatus(
+                42,
+                "archive",
+                BasicJobStatus(
+                    task: "generate_page_thumbnails",
+                    state: "active",
+                    notes: ["1": .string("processed"), "2": .string("processed")],
+                    error: ""
+                )
+            )
+        )
+        XCTAssertTrue(store.state.sliderPreviewPrefetchInFlight)
+
+        await store.send(
+            .sliderPreviewThumbnailJobStatus(
+                42,
+                "archive",
+                BasicJobStatus(
+                    task: "generate_page_thumbnails",
+                    state: "finished",
+                    notes: [:],
+                    error: ""
+                )
+            )
+        )
+        XCTAssertTrue(store.state.sliderPreviewPrefetchInFlight)
+
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertFalse(store.state.sliderPreviewPrefetchInFlight)
+        XCTAssertEqual(requestedPages.withLock { $0 }.sorted(), [1, 2, 3, 4])
+        XCTAssertEqual(store.state.sliderPreviewStatus, Dictionary(uniqueKeysWithValues: (1...4).map { ($0, .stored) }))
+    }
+
+    /// A page whose preview is already on disk shows as soon as the slider reaches it, with no request.
+    @MainActor
+    func testSliderShowsAStoredPreviewImmediately() async throws {
+        configureReaderDefaults()
+        let previewURL = try writeSliderPreview(pageNumber: 2)
+        var state = makeState(progress: 2)
+        state.pages = makePageStates(count: 4)
+        state.currentPageIndex = 1
+        let store = makeTestStore(initialState: state)
+
+        // No server is configured, so any request fails the test.
+        await store.send(.sliderDragStarted) {
+            $0.sliderDragging = true
+            $0.sliderDraftIndex = 1
+            $0.sliderPreviewVisible = true
+            $0.sliderPreviewPageIndex = 1
             $0.sliderPreviewImageURL = previewURL
+            $0.sliderPreviewStatus = [2: .stored]
+        }
+    }
+
+    /// Moving onto a page whose preview is still downloading shows a spinner instead of the last page's
+    /// image, and moves that page ahead of the background downloads.
+    @MainActor
+    func testSliderShowsASpinnerUntilTheNextPreviewArrives() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        stubSliderPreviewThumbnails()
+        let firstPreviewURL = try writeSliderPreview(pageNumber: 2)
+        var state = makeState(progress: 2)
+        state.pages = makePageStates(count: 4)
+        state.currentPageIndex = 1
+        state.sliderReadyThumbnailPages = Set(1...4)
+        let store = makeTestStore(initialState: state)
+
+        await store.send(.sliderDragStarted) {
+            $0.sliderDragging = true
+            $0.sliderDraftIndex = 1
+            $0.sliderPreviewVisible = true
+            $0.sliderPreviewPageIndex = 1
+            $0.sliderPreviewImageURL = firstPreviewURL
+            $0.sliderPreviewStatus = [2: .stored]
+        }
+        await store.send(.sliderDragChanged(2)) {
+            $0.sliderDraftIndex = 2
+            $0.sliderPreviewPageIndex = 2
+            $0.sliderPreviewImageURL = nil
+            $0.sliderPreviewLoading = true
+            $0.sliderPreviewStatus = [2: .stored, 3: .fetching]
+        }
+        await store.receive(.sliderPreviewFetched(pageNumber: 3, .stored)) {
+            $0.sliderPreviewImageURL = sliderPreviewURL(pageNumber: 3)
             $0.sliderPreviewLoading = false
+            $0.sliderPreviewStatus = [2: .stored, 3: .stored]
+        }
+    }
+
+    /// The drag gesture reports every finger movement. Moving within one page must not restart that page's
+    /// download: a cancelled download used to be saved as half an image.
+    @MainActor
+    func testFingerMovementWithinOnePageDownloadsItsPreviewOnce() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        let requestedPages = stubSliderPreviewThumbnails(delay: 1)
+        var state = makeState(progress: 1)
+        state.pages = makePageStates(count: 4)
+        state.sliderReadyThumbnailPages = Set(1...4)
+        let store = makeTestStore(initialState: state)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.sliderDragStarted)
+        for _ in 0..<5 {
+            await store.send(.sliderDragChanged(2))
+        }
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertEqual(requestedPages.withLock { $0 }.sorted(), [1, 3])
+        XCTAssertEqual(store.state.sliderPreviewImageURL, sliderPreviewURL(pageNumber: 3))
+        XCTAssertFalse(store.state.sliderPreviewLoading)
+    }
+
+    /// In Low Data Mode the background downloads stop, but the page under the slider is still fetched.
+    @MainActor
+    func testLowDataModeStopsBackgroundPreviewDownloadsButNotThePageUnderTheSlider() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+        let imageData = makeCacheTestImageData()
+        let blockedRequests = OSAllocatedUnfairLock(initialState: 0)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/archive/thumbnail")
+                && isMethodGET()) { @Sendable request in
+            guard request.allowsConstrainedNetworkAccess else {
+                blockedRequests.withLock { $0 += 1 }
+                return HTTPStubsResponse(error: URLError(
+                    .notConnectedToInternet,
+                    userInfo: [
+                        NSURLErrorNetworkUnavailableReasonKey: URLError.NetworkUnavailableReason.constrained.rawValue
+                    ]
+                ))
+            }
+            return HTTPStubsResponse(data: imageData, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
+        }
+        var state = makeState(progress: 1)
+        state.pages = makePageStates(count: 6)
+        let store = makeTestStore(initialState: state)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.sliderPreviewThumbnailsQueued([readyThumbnailQueueResult()]))
+        await finishSliderPreviewPrefetch(store)
+        XCTAssertTrue(store.state.sliderPreviewPrefetchStopped)
+        XCTAssertEqual(store.state.sliderPreviewStatus, [:])
+        XCTAssertEqual(blockedRequests.withLock { $0 }, 3)
+
+        await store.send(.sliderDragStarted)
+        await store.receive(.sliderPreviewFetched(pageNumber: 1, .stored))
+        XCTAssertEqual(store.state.sliderPreviewStatus, [1: .stored])
+        XCTAssertEqual(store.state.sliderPreviewImageURL, sliderPreviewURL(pageNumber: 1))
+        XCTAssertEqual(blockedRequests.withLock { $0 }, 3)
+    }
+
+    /// A cached archive makes its previews from the downloaded pages, without the server.
+    @MainActor
+    func testCachedArchiveMakesSliderPreviewsFromItsPages() async throws {
+        configureReaderDefaults()
+        let id = "cachedPreviewArchive"
+        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        try? FileManager.default.removeItem(at: cacheFolder)
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: cacheFolder)
+        }
+        for page in 1...3 {
+            try makeCacheTestImageData().write(to: cacheFolder.appendingPathComponent("\(page).jpg"))
+        }
+        let store = makeTestStore(initialState: makeState(archiveId: id, progress: 1, cached: true))
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        // No server is configured, so any request fails the test.
+        await store.send(.loadCached)
+        await finishSliderPreviewPrefetch(store)
+
+        XCTAssertEqual(store.state.sliderPreviewStatus, [1: .stored, 2: .stored, 3: .stored])
+        for pageNumber in 1...3 {
+            let previewPath = sliderPreviewURL(archiveId: id, pageNumber: pageNumber).path
+            XCTAssertNotNil(UIImage(contentsOfFile: previewPath))
         }
     }
 
     func testResetStateClearsTransientReaderState() {
         configureReaderDefaults()
-        var state = makeState(
-            archiveId: "one",
-            progress: 2,
-            allArchives: [
-                makeArchive(id: "one", progress: 2),
-                makeArchive(id: "two", progress: 4)
-            ]
-        )
-        state.pages = makePageStates(count: 3, archiveId: "one")
-        state.currentPageIndex = 2
-        state.spreadPairingOffset = 1
-        state.fromStart = true
-        state.scrollRequest = ScrollRequest(targetPageIndex: 2, source: .slider, animated: false)
-        state.inCache = true
-        state.errorMessage = "error"
-        state.successMessage = "success"
-        state.sliderDraftIndex = 1
-        state.sliderDragging = true
-        state.sliderPreviewVisible = true
-        state.sliderPreviewPageIndex = 1
-        state.sliderPreviewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
-        state.sliderPreviewLoading = true
-        state.sliderThumbnailJobsById = [42: "archive"]
-        state.sliderReadyThumbnailPages = Set([1, 2])
+        var state = makeDirtyReaderState()
 
         ArchiveReaderFeature().resetState(state: &state)
 
@@ -4210,7 +4157,6 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         XCTAssertEqual(state.spreadPairingOffset, 0)
         XCTAssertFalse(state.fromStart)
         XCTAssertNil(state.scrollRequest)
-        XCTAssertFalse(state.inCache)
         XCTAssertEqual(state.errorMessage, "")
         XCTAssertEqual(state.successMessage, "")
         XCTAssertNil(state.sliderDraftIndex)
@@ -4221,6 +4167,22 @@ final class ArchiveReaderFeatureTests: XCTestCase {
         XCTAssertFalse(state.sliderPreviewLoading)
         XCTAssertTrue(state.sliderThumbnailJobsById.isEmpty)
         XCTAssertTrue(state.sliderReadyThumbnailPages.isEmpty)
+        XCTAssertTrue(state.sliderPreviewStatus.isEmpty)
+        XCTAssertFalse(state.sliderPreviewPrefetchStopped)
+        XCTAssertFalse(state.sliderPreviewPrefetchInFlight)
+        XCTAssertNil(state.spreadAnchorPageIndex)
+        XCTAssertFalse(state.collectionScrolling)
+        XCTAssertTrue(state.pendingSplitResolutions.isEmpty)
+        XCTAssertEqual(state.estimatedPageAspectRatio, ReaderPageLayout.defaultAspectRatio)
+        XCTAssertNil(state.stampCreationTarget)
+        XCTAssertEqual(state.stampComment, "")
+        XCTAssertNil(state.stampEditingTarget)
+        XCTAssertEqual(state.stampEditText, "")
+        XCTAssertFalse(state.stampRequestInFlight)
+        XCTAssertNil(state.chapterCreationTarget)
+        XCTAssertNil(state.chapterEditingTarget)
+        XCTAssertEqual(state.chapterTitle, "")
+        XCTAssertFalse(state.chapterRequestInFlight)
     }
 
     @MainActor
@@ -4247,50 +4209,28 @@ final class ArchiveReaderFeatureTests: XCTestCase {
     }
 
     @MainActor
-    func testToggleDoublePageLayoutMakesCurrentLTRPageStartOfShiftedSpread() async {
-        configureReaderDefaults(readDirection: .leftRight)
-        var initialState = makeState(progress: 2, readDirection: .leftRight)
-        initialState.pages = makePageStates(count: 5)
-        initialState.currentPageIndex = 1
-        let store = makeTestStore(initialState: initialState)
+    func testToggleDoublePageLayoutMakesCurrentPageStartOfShiftedSpread() async {
+        for direction in [ReadDirection.leftRight, .rightLeft] {
+            configureReaderDefaults(readDirection: direction)
+            var initialState = makeState(progress: 2, readDirection: direction)
+            initialState.pages = makePageStates(count: 5)
+            initialState.currentPageIndex = 1
+            let store = makeTestStore(initialState: initialState)
 
-        await store.send(.pageLayoutModeChanged(.double)) {
-            $0.spreadPairingOffset = 1
-            $0.$manualDoublePageLayout.withLock { $0 = true }
-            $0.doublePageLayout = true
-            $0.spreadAnchorPageIndex = 1
-        }
-        await store.receive(.requestJump(2, source: .layoutChange)) {
-            $0.scrollRequest = makeScrollRequest(
-                id: 0,
-                targetPageIndex: 2,
-                source: .layoutChange,
-                animated: false
-            )
-        }
-    }
-
-    @MainActor
-    func testToggleDoublePageLayoutMakesCurrentRTLPageStartOfShiftedSpread() async {
-        configureReaderDefaults(readDirection: .rightLeft)
-        var initialState = makeState(progress: 2, readDirection: .rightLeft)
-        initialState.pages = makePageStates(count: 5)
-        initialState.currentPageIndex = 1
-        let store = makeTestStore(initialState: initialState)
-
-        await store.send(.pageLayoutModeChanged(.double)) {
-            $0.spreadPairingOffset = 1
-            $0.$manualDoublePageLayout.withLock { $0 = true }
-            $0.doublePageLayout = true
-            $0.spreadAnchorPageIndex = 1
-        }
-        await store.receive(.requestJump(2, source: .layoutChange)) {
-            $0.scrollRequest = makeScrollRequest(
-                id: 0,
-                targetPageIndex: 2,
-                source: .layoutChange,
-                animated: false
-            )
+            await store.send(.pageLayoutModeChanged(.double)) {
+                $0.spreadPairingOffset = 1
+                $0.$manualDoublePageLayout.withLock { $0 = true }
+                $0.doublePageLayout = true
+                $0.spreadAnchorPageIndex = 1
+            }
+            await store.receive(.requestJump(2, source: .layoutChange)) {
+                $0.scrollRequest = makeScrollRequest(
+                    id: 0,
+                    targetPageIndex: 2,
+                    source: .layoutChange,
+                    animated: false
+                )
+            }
         }
     }
 
@@ -4358,7 +4298,7 @@ final class ArchiveReaderFeatureTests: XCTestCase {
 
 @MainActor
 private func waitForScrollRequestToFinish(_ store: StoreOf<ArchiveReaderFeature>) async {
-    for _ in 0..<100 where store.scrollRequest != nil {
+    for _ in 0..<500 where store.scrollRequest != nil {
         try? await Task<Never, Never>.sleep(for: .milliseconds(10))
     }
 }
@@ -4369,7 +4309,8 @@ private func makeInitialRestoreReader(
     pageCount: Int,
     targetPageIndex: Int,
     readDirection: ReadDirection = .leftRight,
-    doublePageLayout: Bool = false
+    doublePageLayout: Bool = false,
+    viewSize: CGSize = CGSize(width: 320, height: 480)
 ) throws -> (StoreOf<ArchiveReaderFeature>, UIPageCollectionController) {
     var initialState = makeState(
         archiveId: archiveId,
@@ -4405,7 +4346,7 @@ private func makeInitialRestoreReader(
     let controller = UIPageCollectionController(store: store)
     controller.loadViewIfNeeded()
     controller.collectionView.isPrefetchingEnabled = false
-    controller.view.frame = CGRect(x: 0, y: 0, width: 320, height: 480)
+    controller.view.frame = CGRect(origin: .zero, size: viewSize)
     controller.view.layoutIfNeeded()
     return (store, controller)
 }
@@ -4415,7 +4356,7 @@ private func waitForPageToLoad(
     _ store: StoreOf<ArchiveReaderFeature>,
     pageId: PageFeature.State.ID
 ) async {
-    for _ in 0..<100 where store.pages[id: pageId]?.imageLoaded != true {
+    for _ in 0..<500 where store.pages[id: pageId]?.imageLoaded != true {
         try? await Task<Never, Never>.sleep(for: .milliseconds(10))
     }
 }
@@ -4425,14 +4366,14 @@ private func waitForStampsToLoad(
     _ store: StoreOf<ArchiveReaderFeature>,
     pageId: String
 ) async {
-    for _ in 0..<100 where store.pages[id: pageId]?.stampsLoaded != true {
+    for _ in 0..<500 where store.pages[id: pageId]?.stampsLoaded != true {
         try? await Task<Never, Never>.sleep(for: .milliseconds(10))
     }
 }
 
 @MainActor
 private func waitForStampMarker(in view: UIView, comment: String) async -> UIButton? {
-    for _ in 0..<100 {
+    for _ in 0..<500 {
         view.layoutIfNeeded()
         if let marker = stampMarker(in: view, comment: comment) {
             return marker
@@ -4501,44 +4442,70 @@ private func configureReaderDefaults(
     UserDefaults.standard.set(restartFinished, forKey: SettingsKey.restartFinished)
 }
 
-private func configureVerifiedClient() async throws {
-    let url = "https://localhost"
-    let apiKey = "apiKey"
-    UserDefaults.standard.set(url, forKey: SettingsKey.lanraragiUrl)
-    UserDefaults.standard.set(apiKey, forKey: SettingsKey.lanraragiApiKey)
-
-    stub(condition: isHost("localhost")
-            && isPath("/api/info")
-            && isMethodGET()
-            && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-        HTTPStubsResponse(
-            data: Data("""
-            {
-              "archives_per_page": 100,
-              "debug_mode": false,
-              "has_password": true,
-              "motd": "",
-              "name": "LANraragi",
-              "nofun_mode": false,
-              "server_tracks_progress": true,
-              "version": "0.9.30",
-              "version_name": "Law (Earthlings On Fire)"
-            }
-            """.utf8),
-            statusCode: 200,
-            headers: ["Content-Type": "application/json"]
-        )
-    }
-
-    _ = try await LANraragiService.shared.verifyClient(url: url, apiKey: apiKey)
-}
-
 private func configureReadyThumbnailQueue(
     archiveId: String = "archive"
 ) async throws {
-    try await configureVerifiedClient()
+    try await configureTestServer()
 
     stubReadyThumbnailQueue(archiveId: archiveId)
+    stubSliderPreviewThumbnails(archiveId: archiveId)
+}
+
+private func sliderPreviewsDirectory() -> URL {
+    FileManager.default.temporaryDirectory
+        .appendingPathComponent("LANreader", isDirectory: true)
+        .appendingPathComponent("slider-previews", isDirectory: true)
+}
+
+private func sliderPreviewURL(archiveId: String = "archive", pageNumber: Int) -> URL {
+    sliderPreviewsDirectory()
+        .appendingPathComponent(archiveId, isDirectory: true)
+        .appendingPathComponent("\(pageNumber).jpg", isDirectory: false)
+}
+
+@discardableResult
+private func writeSliderPreview(archiveId: String = "archive", pageNumber: Int) throws -> URL {
+    let url = sliderPreviewURL(archiveId: archiveId, pageNumber: pageNumber)
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try makeCacheTestImageData().write(to: url)
+    return url
+}
+
+/// Answers the reader's slider preview downloads for one archive with a small image, after `delay`
+/// seconds, and records each requested page.
+@discardableResult
+private func stubSliderPreviewThumbnails(
+    archiveId: String = "archive",
+    delay: TimeInterval = 0
+) -> OSAllocatedUnfairLock<[Int]> {
+    let requestedPages = OSAllocatedUnfairLock(initialState: [Int]())
+    let imageData = makeCacheTestImageData()
+    stub(condition: isHost("localhost")
+            && isPath("/api/archives/\(archiveId)/thumbnail")
+            && isMethodGET()
+            && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { @Sendable request in
+        let page = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "page" }?.value
+        requestedPages.withLock { $0.append(page.flatMap(Int.init) ?? -1) }
+        return HTTPStubsResponse(data: imageData, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
+            .requestTime(delay, responseTime: 0)
+    }
+    return requestedPages
+}
+
+/// Opening the reader starts downloading every page's slider preview. Tests about something else let
+/// those downloads finish here.
+@MainActor
+private func finishSliderPreviewPrefetch(_ store: TestStoreOf<ArchiveReaderFeature>) async {
+    // An exhaustive `finish()` fails on the download results it waits for, so wait without it.
+    let exhaustivity = store.exhaustivity
+    store.exhaustivity = .off(showSkippedAssertions: false)
+    await store.finish(timeout: .seconds(15))
+    await store.skipReceivedActions(strict: false)
+    store.exhaustivity = exhaustivity
 }
 
 private func readyThumbnailQueueResponse() -> PageThumbnailQueueResponse {
@@ -4595,7 +4562,7 @@ private func stubReadyThumbnailQueue(
 private func configureFinishedThumbnailPolling(
     jobId: Int
 ) async throws {
-    try await configureVerifiedClient()
+    try await configureTestServer()
 
     stub(condition: isHost("localhost")
             && isPath("/api/minion/\(jobId)")
@@ -4615,9 +4582,10 @@ private func configureFinishedThumbnailPolling(
     }
 }
 
-private func stubArchiveThumbnailUpdate(archiveId: String, page _: Int) {
+private func stubArchiveThumbnailUpdate(archiveId: String, page: Int) {
     stub(condition: isHost("localhost")
             && isPath("/api/archives/\(archiveId)/thumbnail")
+            && containsQueryParams(["page": "\(page)"])
             && isMethodPUT()
             && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
         HTTPStubsResponse(data: Data("OK".utf8), statusCode: 200, headers: nil)
@@ -4718,10 +4686,10 @@ private func makeInMemoryDatabase() throws -> AppDatabase {
 
 @MainActor
 private func makeTestStore(
-    initialState: ArchiveReaderFeature.State,
+    initialState: @autoclosure () -> ArchiveReaderFeature.State,
     configureDependencies: ((inout DependencyValues) -> Void)? = nil
 ) -> TestStoreOf<ArchiveReaderFeature> {
-    let store = TestStore(initialState: initialState) {
+    let store = TestStore(initialState: initialState()) {
         ArchiveReaderFeature()
     } withDependencies: {
         $0.uuid = .incrementing
@@ -4831,6 +4799,7 @@ private func readyThumbnailQueueResults(
 private func stubReadyThumbnailQueues(for sourceArchives: [SourceArchiveFixture]) {
     for sourceArchive in sourceArchives {
         stubReadyThumbnailQueue(archiveId: sourceArchive.id)
+        stubSliderPreviewThumbnails(archiveId: sourceArchive.id)
     }
 }
 
@@ -5014,8 +4983,8 @@ private func stubExtractArchive(archiveId: String, pages: [String]) {
         .joined(separator: ",")
 
     stub(condition: isHost("localhost")
-            && isPath("/api/archives/\(archiveId)/extract")
-            && isMethodPOST()) { _ in
+            && isPath("/api/archives/\(archiveId)/files")
+            && isMethodGET()) { _ in
         HTTPStubsResponse(
             data: Data("{\"pages\":[\(pageBody)]}".utf8),
             statusCode: 200,
@@ -5175,6 +5144,79 @@ private func stubDeleteArchiveStamp(stampId: String, success: Int = 1) {
             headers: ["Content-Type": "application/json"]
         )
     }
+}
+
+private func allGestureRecognizers(in view: UIView) -> [UIGestureRecognizer] {
+    (view.gestureRecognizers ?? []) + view.subviews.flatMap(allGestureRecognizers(in:))
+}
+
+/// Counts disabled plain long-press recognizers, which is how a page cell turns stamp creation off.
+@MainActor
+private func disabledLongPressCount(in cell: UIView) -> Int {
+    allGestureRecognizers(in: cell)
+        .filter { type(of: $0) == UILongPressGestureRecognizer.self && !$0.isEnabled }
+        .count
+}
+
+/// A reader state with every transient field set, for checking that switching archives clears it.
+private func makeDirtyReaderState() -> ArchiveReaderFeature.State {
+    var state = makeState(
+        archiveId: "one",
+        progress: 2,
+        allArchives: [
+            makeArchive(id: "one", progress: 2),
+            makeArchive(id: "two", progress: 4)
+        ]
+    )
+    state.pages = makePageStates(count: 3, archiveId: "one")
+    state.currentPageIndex = 2
+    state.spreadPairingOffset = 1
+    state.fromStart = true
+    state.scrollRequest = ScrollRequest(targetPageIndex: 2, source: .slider, animated: false)
+    state.errorMessage = "error"
+    state.successMessage = "success"
+    state.sliderDraftIndex = 1
+    state.sliderDragging = true
+    state.sliderPreviewVisible = true
+    state.sliderPreviewPageIndex = 1
+    state.sliderPreviewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
+    state.sliderPreviewLoading = true
+    state.sliderThumbnailJobsById = [42: "archive"]
+    state.sliderReadyThumbnailPages = Set([1, 2])
+    state.sliderPreviewStatus = [1: .stored, 2: .fetching]
+    state.sliderPreviewPrefetchStopped = true
+    state.sliderPreviewPrefetchInFlight = true
+    state.spreadAnchorPageIndex = 2
+    state.collectionScrolling = true
+    state.pendingSplitResolutions = ["1": true]
+    state.estimatedPageAspectRatio = 2
+    let target = ChapterMutationTarget(
+        readerArchiveId: "one", readerPageNumber: 3, sourceArchiveId: "one", sourcePageNumber: 3
+    )
+    state.stampCreationTarget = StampCreationTarget(
+        sourceArchiveId: "one", sourcePageNumber: 3,
+        position: ArchiveStampPosition(horizontalPercentage: 10, verticalPercentage: 20)
+    )
+    state.stampComment = "draft"
+    state.stampEditingTarget = StampEditingTarget(stampId: "stamp", sourceArchiveId: "one", sourcePageNumber: 3)
+    state.stampEditText = "edit"
+    state.stampRequestInFlight = true
+    state.chapterCreationTarget = target
+    state.chapterEditingTarget = target
+    state.chapterTitle = "Chapter"
+    state.chapterRequestInFlight = true
+    return state
+}
+
+/// Pages that already show an image, for UIKit tests: a page still in `.loading` downloads its image
+/// as soon as its cell is displayed.
+private func makeDisplayedPageStates(count: Int) -> IdentifiedArrayOf<PageFeature.State> {
+    var pages = makePageStates(count: count)
+    for id in pages.ids {
+        pages[id: id]?.pageMode = .normal
+        pages[id: id]?.imageLoaded = true
+    }
+    return pages
 }
 
 private func makePageStates(

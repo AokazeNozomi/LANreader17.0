@@ -4,7 +4,7 @@ import OHHTTPStubs
 import OHHTTPStubsSwift
 @testable import LANreader
 
-final class ArchiveListHideReadTests: XCTestCase {
+final class ArchiveListHideReadTests: LANreaderTestCase {
     override func tearDown() {
         UserDefaults.standard.removeObject(forKey: SettingsKey.lanraragiUrl)
         UserDefaults.standard.removeObject(forKey: SettingsKey.lanraragiApiKey)
@@ -27,7 +27,7 @@ final class ArchiveListHideReadTests: XCTestCase {
 
     @MainActor
     func testHideReadKeepsLoadingPastFullyReadPages() async throws {
-        try await configureArchiveListTestClient()
+        try await configureTestServer()
         stubSearchPage(start: "0", archives: [("read-0", true), ("read-1", true)], total: 5)
         stubSearchPage(start: "2", archives: [("read-2", true), ("read-3", true)], total: 5)
         stubSearchPage(start: "4", archives: [("unread-4", false)], total: 5)
@@ -50,9 +50,15 @@ final class ArchiveListHideReadTests: XCTestCase {
 
     @MainActor
     func testHideReadStopsAtTheEndWhenEveryArchiveIsRead() async throws {
-        try await configureArchiveListTestClient()
+        try await configureTestServer()
         stubSearchPage(start: "0", archives: [("read-0", true), ("read-1", true)], total: 4)
         stubSearchPage(start: "2", archives: [("read-2", true), ("read-3", true)], total: 4)
+        stub(condition: isHost("localhost")
+                && isPath("/api/search")
+                && containsQueryParams(["start": "4"])) { @Sendable _ in
+            XCTFail("All 4 archives are loaded, so there is no page past the end to request")
+            return HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
+        }
         let store = TestStore(initialState: makeHideReadScrollState()) { ArchiveListFeature() }
         store.timeout = .seconds(5)
         store.exhaustivity = .off
@@ -70,7 +76,7 @@ final class ArchiveListHideReadTests: XCTestCase {
 
     @MainActor
     func testTurningOnHideReadLoadsNextPageWhenArchivesAreHidden() async throws {
-        try await configureArchiveListTestClient()
+        try await configureTestServer()
         stubSearchPage(start: "2", archives: [("unread-2", false), ("unread-3", false)], total: 4)
         var state = makeHideReadScrollState()
         state.$hideRead = Shared(value: false)

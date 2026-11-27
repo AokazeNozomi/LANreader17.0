@@ -2,15 +2,15 @@ import ComposableArchitecture
 import SwiftUI
 import StoreKit
 
-@Reducer struct SupportFeature {
+@Reducer public struct SupportFeature: Sendable {
     @ObservableState
-    struct State: Equatable {
+    public struct State: Equatable {
         var loading = false
         var selectedSupportType: SupportType = .yearly
         var purchaseSuccess = false
     }
 
-    enum Action: Equatable, BindableAction {
+    public enum Action: Equatable, BindableAction {
         case binding(BindingAction<State>)
 
         case startPurchase
@@ -23,7 +23,7 @@ import StoreKit
 
     @Dependency(\.openURL) var openURL
 
-    var body: some ReducerOf<Self> {
+    public var body: some ReducerOf<Self> {
         BindingReducer()
 
         Reduce { state, action in
@@ -162,45 +162,6 @@ struct SupportView: View {
                         .foregroundStyle(.white)
                 }
             }
-        }
-    }
-}
-
-class UISupportViewController: UIViewController {
-    private let store: StoreOf<SupportFeature>
-    private var hostingController: UIHostingController<SupportView>!
-
-    init(store: StoreOf<SupportFeature>) {
-        self.store = store
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-
-        self.hostingController = UIHostingController(rootView: SupportView(store: store))
-
-        navigationItem.title = String(localized: "settings.support")
-
-        add(hostingController)
-        NSLayoutConstraint.activate([
-            hostingController!.view.topAnchor.constraint(equalTo: view.topAnchor),
-            hostingController!.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            hostingController!.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            hostingController!.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        if #available(iOS 18.0, *) {
-            tabBarController?.setTabBarHidden(true, animated: false)
-        } else {
-            tabBarController?.tabBar.isHidden = true
         }
     }
 }

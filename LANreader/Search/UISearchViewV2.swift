@@ -103,7 +103,11 @@ import UIKit
                         logger.error("failed to save search history. \(error)")
                     }
                 }
-                return .merge(.cancel(id: CancelId.search), .send(.loadRecentSearches))
+                return .merge(
+                    .cancel(id: CancelId.search),
+                    .send(.loadRecentSearches),
+                    .send(.archiveList(.reloadFromFirstPage))
+                )
             case .searchCleared:
                 guard state.archiveList.filter.filter != nil else { return .none }
                 state.archiveList.filter = SearchFilter(category: nil, filter: nil)
@@ -129,6 +133,64 @@ import UIKit
             }
         }
     }
+}
+
+@Reducer public struct SearchTabFeature: Sendable {
+    @ObservableState
+    public struct State: Equatable {
+        var root = SearchFeature.State()
+        var path = StackState<ArchiveFlowPath.State>()
+    }
+
+    public enum Action {
+        case root(SearchFeature.Action)
+        case path(StackActionOf<ArchiveFlowPath>)
+        case openDeepLinkSearch(String)
+    }
+
+    public var body: some ReducerOf<Self> {
+        Scope(\.root, action: \.root) {
+            SearchFeature()
+        }
+
+        Reduce { state, action in
+            switch action {
+            case let .openDeepLinkSearch(query):
+                state.path.removeAll()
+                return .send(.root(.recentSearchTapped(query)))
+            case let .root(.archiveList(.openReader(archiveId, fromStart))):
+                appendReader(
+                    archiveId: archiveId,
+                    fromStart: fromStart,
+                    archiveList: state.root.archiveList,
+                    to: &state.path
+                )
+                return .none
+            case let .path(pathAction):
+                reduceArchiveFlowPath(path: &state.path, action: pathAction)
+                return .none
+            case .root:
+                return .none
+            }
+        }
+        .forEach(\.path, action: \.path)
+    }
+}
+
+@MainActor
+func makeSearchNavigationController(
+    store: StoreOf<SearchTabFeature>
+) -> NavigationStackController {
+    @UIBindable var store = store
+    return NavigationStackController(
+        path: $store.scope(\.path, action: \.path),
+        root: {
+            UISearchViewV2Controller(
+                store: store.scope(\.root, action: \.root)
+            )
+        },
+        destination: makeArchiveFlowDestination
+    )
 }
 
 class UISearchViewV2Controller: UIViewController {
@@ -204,6 +266,7 @@ class UISearchViewV2Controller: UIViewController {
     private var hasRenderedSuggestions = false
     private var isEditingSearchText = false
     private var isBrowsingSuggestions = false
+    private var wasLoadingSearch = false
 
     // MARK: - Init
     init(store: StoreOf<SearchFeature>) {
@@ -344,6 +407,27 @@ class UISearchViewV2Controller: UIViewController {
     }
 
     private func setupObserve() {
+        wasLoadingSearch = store.archiveList.loading
+
+        observe { [weak self] in
+            guard let self else { return }
+            let keyword = store.keyword
+            if activeSearchBar.text != keyword {
+                activeSearchBar.text = keyword
+            }
+        }
+
+        observe { [weak self] in
+            guard let self else { return }
+            let isLoading = store.archiveList.loading
+            defer { wasLoadingSearch = isLoading }
+            guard isLoading, !wasLoadingSearch else { return }
+            isEditingSearchText = false
+            isBrowsingSuggestions = false
+            activeSearchBar.resignFirstResponder()
+            hideSuggestions(animated: false)
+        }
+
         observe { [weak self] in
             self?.renderSuggestions()
         }
@@ -375,15 +459,6 @@ class UISearchViewV2Controller: UIViewController {
         suggestionsTableView.reloadData()
         updateSuggestionsVisibility(animated: hasRenderedSuggestions)
         hasRenderedSuggestions = true
-    }
-
-    func showSearch(keyword: String) {
-        loadViewIfNeeded()
-        activeSearchBar.text = keyword
-        isEditingSearchText = false
-        isBrowsingSuggestions = false
-        activeSearchBar.resignFirstResponder()
-        hideSuggestions(animated: false)
     }
 
     private func runRecentSearch(_ keyword: String) {

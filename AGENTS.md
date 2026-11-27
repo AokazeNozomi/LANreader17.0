@@ -22,9 +22,9 @@ Use this file as the source of truth for Codex-style work in this repository.
 - Main app scheme: `LANreader`
 - Secondary scheme: `Action`
 - Test target: `LANreaderTests`
-- CI selects Xcode 26.6 from `/Applications/Xcode_26.6.app`.
-- CI simulator destination: `platform=iOS Simulator,OS=26.5,name=iPad Pro 11-inch (M5)`
-- Branch protection requires the matrix-generated `verify (platform=iOS Simulator,OS=26.5,name=iPad Pro 11-inch (M5))` check name; preserve that identity when editing CI.
+- CI runs on the `xcode-27` GitHub-hosted runner (public preview) and selects Xcode 27.2 from `/Applications/Xcode_27.2.app`.
+- CI simulator destination: `platform=iOS Simulator,OS=27.2,name=iPad Pro 11-inch (M5)`
+- Branch protection requires the matrix-generated `verify (platform=iOS Simulator,OS=27.2,name=iPad Pro 11-inch (M5))` check name; preserve that identity when editing CI.
 - CI verification command: `./scripts/verify`
 - Current active GitHub workflows are `ci.yml` and `manual-ipa-release.yml`.
 - Local unsigned IPA packaging is supported.
@@ -96,6 +96,8 @@ Use this file as the source of truth for Codex-style work in this repository.
 - When changing LANraragi API behavior, add or update stubbed tests before relying on simulator-only verification.
 - Reader reducer and positioning behavior belongs in focused `ArchiveReaderFeatureTests` coverage, including relevant single-page, double-page, split-page, RTL, cached, and Tankoubon cases.
 - Stub every request a network-backed test triggers, including follow-up requests such as thumbnails, so no test reaches a real host.
+- Subclass `LANreaderTestCase`, not `XCTestCase`. It fails the test on any request no stub answers and restores the app's settings afterwards. Call `allowRequestsWithoutStubs()` only in a test that must use the real URL loading system.
+- Mark stub response closures `@Sendable` inside `@MainActor` tests. OHHTTPStubs calls them on a networking thread, and a main-actor closure crashes the test process there.
 - Give `TestStore`s that wait on stubbed requests an explicit timeout; the 1-second default is too short on CI runners.
 
 ## Verification
@@ -130,7 +132,8 @@ Use this file as the source of truth for Codex-style work in this repository.
 
 When asked to create a pull request:
 
-- Always increment `CURRENT_PROJECT_VERSION` by exactly 1, even when the user does not explicitly request a build-number bump. Keep all LANreader and Action target build settings in sync.
-- Before creating the PR, read the current `MARKETING_VERSION`, tell the user its value, and ask whether it should be bumped. If the user already specified the marketing-version change, do not ask again.
+- When the PR changes the shipped app (`LANreader/`, `Action/`, project build settings, or dependencies), increment `CURRENT_PROJECT_VERSION` by exactly 1, even when the user does not explicitly request a build-number bump. Keep all LANreader and Action target build settings in sync.
+- Do not bump `CURRENT_PROJECT_VERSION` or ask about `MARKETING_VERSION` for changes that do not affect the app itself, such as CI, scripts, tests, or documentation.
+- For app changes, before creating the PR, read the current `MARKETING_VERSION`, tell the user its value, and ask whether it should be bumped. If the user already specified the marketing-version change, do not ask again.
 - If a marketing-version bump is requested, update all LANreader and Action target build settings together.
 - Verify the resolved values across every build configuration in `LANreader.xcodeproj/project.pbxproj`; do not update only the main app target or only one configuration.

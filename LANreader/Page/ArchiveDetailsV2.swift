@@ -23,7 +23,6 @@ import GRDBQuery
         var loading = false
         let cached: Bool
         var showAlert: Bool = false
-        var deleteSucceeded = false
 
         init(
             archive: Shared<ArchiveItem>,
@@ -33,6 +32,9 @@ import GRDBQuery
             self._archive = archive
             self.cached = cached
             self.tankoubonMetadata = tankoubonMetadata
+            self.title = tankoubonMetadata?.name ?? archive.wrappedValue.name
+            self.editableTags = tankoubonMetadata?.tags ?? archive.wrappedValue.tags
+            self.readOnlyTags = tankoubonMetadata?.includedArchiveTags ?? ""
         }
 
         var isTankoubon: Bool {
@@ -69,6 +71,7 @@ import GRDBQuery
 
         case deleteButtonTapped
         case deleteSuccess
+        case tagTapped(String)
     }
 
     @Dependency(\.lanraragiService) var service
@@ -104,6 +107,7 @@ import GRDBQuery
                     await send(.setErrorMessage(error.localizedDescription))
                 }
             case .loadLocalFields:
+                guard state.editMode != .active else { return .none }
                 state.title = state.tankoubonMetadata?.name ?? state.archive.name
                 state.editableTags = state.tankoubonMetadata?.tags ?? state.archive.tags
                 state.readOnlyTags = state.tankoubonMetadata?.includedArchiveTags ?? ""
@@ -113,7 +117,6 @@ import GRDBQuery
                 return .none
             case .confirmDelete:
                 state.loading = true
-                state.deleteSucceeded = false
                 if state.cached {
                     return .run { [id = state.archive.id] send in
                         let deleted = try database.deleteCache(id)
@@ -236,12 +239,13 @@ import GRDBQuery
                 return .none
             case .deleteSuccess:
                 state.loading = false
-                state.deleteSucceeded = true
                 if !state.cached {
                     state.$archiveItems.withLock {
                         _ = $0.remove(id: state.archive.id)
                     }
                 }
+                return .none
+            case .tagTapped:
                 return .none
             case .binding:
                 return .none
@@ -256,17 +260,9 @@ struct ArchiveDetailsV2: View {
     @Environment(\.openURL) var openURL
 
     @Bindable var store: StoreOf<ArchiveDetailsFeature>
-    let onDelete: () -> Void
-    let onTagNavigation: (StoreOf<SearchFeature>) -> Void
 
-    init(
-        store: StoreOf<ArchiveDetailsFeature>,
-        onDelete: @escaping () -> Void,
-        onTagNavigation: @escaping (StoreOf<SearchFeature>) -> Void
-    ) {
+    init(store: StoreOf<ArchiveDetailsFeature>) {
         self.store = store
-        self.onDelete = onDelete
-        self.onTagNavigation = onTagNavigation
         self._thumbnailObj = Query(ThumbnailRequest(id: store.archive.id))
     }
 
@@ -338,9 +334,7 @@ struct ArchiveDetailsV2: View {
         .alert(deleteConfirmationTitle, isPresented: $store.showAlert) {
             Button("cancel", role: .cancel) { }
             Button("delete", role: .destructive) {
-                Task {
-                    await store.send(.confirmDelete).finish()
-                }
+                store.send(.confirmDelete)
             }
         } message: {
             if store.deleteTarget == .tankoubon {
@@ -370,11 +364,6 @@ struct ArchiveDetailsV2: View {
                     style: .danger
                 )
                 store.send(.setErrorMessage(""))
-            }
-        }
-        .onChange(of: store.deleteSucceeded) {
-            if store.deleteSucceeded {
-                onDelete()
             }
         }
     }
@@ -685,16 +674,6 @@ struct ArchiveDetailsV2: View {
 
     private func navigateToTag(_ tag: String) {
         let normalizedTag = String(tag.trimmingCharacters(in: .whitespacesAndNewlines))
-        let searchStore = Store(initialState: SearchFeature.State.init(
-            keyword: normalizedTag,
-            archiveList: ArchiveListFeature.State(
-                filter: SearchFilter(category: nil, filter: normalizedTag),
-                loadOnAppear: true,
-                currentTab: .search
-            )
-        )) {
-            SearchFeature()
-        }
-        onTagNavigation(searchStore)
+        store.send(.tagTapped(normalizedTag))
     }
 }

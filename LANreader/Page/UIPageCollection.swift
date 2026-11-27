@@ -67,6 +67,7 @@ class UIPageCollectionController: UIViewController, UICollectionViewDelegate {
     )
     private var lastReportedProgressBucket: Int = -1 // for throttled updates
     private var pullThresholdCrossedHapticsFired = false
+    private var wasInNavigationStack = false
 
     init(store: StoreOf<ArchiveReaderFeature>) {
         self.store = store
@@ -341,11 +342,16 @@ class UIPageCollectionController: UIViewController, UICollectionViewDelegate {
     private func observeLayoutPreferences() {
         observe { [weak self] in
             guard let self else { return }
-            _ = store.manualDoublePageLayout
-            _ = store.automaticPageLayout
-            _ = store.readDirection
-            _ = store.splitImage
-            _ = store.pages.count
+            let key = LayoutPreferenceKey(
+                manualDoublePageLayout: store.manualDoublePageLayout,
+                automaticPageLayout: store.automaticPageLayout,
+                readDirection: store.readDirection,
+                splitImage: store.splitImage,
+                pageCount: store.pages.count
+            )
+            guard key != lastLayoutPreferenceKey else { return }
+            lastLayoutPreferenceKey = key
+            lastReportedReaderSize = nil
             view.setNeedsLayout()
         }
     }
@@ -453,8 +459,18 @@ class UIPageCollectionController: UIViewController, UICollectionViewDelegate {
         return true
     }
 
+    private struct LayoutPreferenceKey: Equatable {
+        let manualDoublePageLayout: Bool
+        let automaticPageLayout: Bool
+        let readDirection: String
+        let splitImage: Bool
+        let pageCount: Int
+    }
+
     // MARK: - Rotation / Size Change Handling
     private var lastLayoutWidth: CGFloat?
+    private var lastReportedReaderSize: CGSize?
+    private var lastLayoutPreferenceKey: LayoutPreferenceKey?
     private var resizeRestoreTarget: ResizeRestoreTarget?
 
     private struct ResizeRestoreTarget {
@@ -493,8 +509,25 @@ class UIPageCollectionController: UIViewController, UICollectionViewDelegate {
         let height = view.window.map {
             $0.bounds.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom
         } ?? view.bounds.height
-        store.send(.readerSizeChanged(CGSize(width: availableItemWidth(), height: height)))
+        let readerSize = CGSize(width: availableItemWidth(), height: height)
+        if !isDetachedFromNavigationStack, lastReportedReaderSize != readerSize {
+            lastReportedReaderSize = readerSize
+            store.send(.readerSizeChanged(readerSize))
+        }
         consumePendingScrollRequestIfPossible()
+    }
+
+    private var isDetachedFromNavigationStack: Bool {
+        guard let navigationController else { return wasInNavigationStack }
+        wasInNavigationStack = true
+        var current: UIViewController? = self
+        while let controller = current {
+            if navigationController.viewControllers.contains(where: { $0 === controller }) {
+                return false
+            }
+            current = controller.parent
+        }
+        return true
     }
 
     // Vertical mode reports the lowest visible page, so keep the top page and how far it was read instead.
@@ -1222,9 +1255,11 @@ extension UIPageCollectionController: UICollectionViewDelegateFlowLayout {
         _ collectionView: UICollectionView,
         willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath
     ) {
+        guard !isDetachedFromNavigationStack else { return }
         if let pageCell = cell as? UIPageCell {
-            Task {
-                await pageCell.store?.send(.load(false)).finish()
+            Task { [weak self, weak pageCell] in
+                guard let self, !self.isDetachedFromNavigationStack else { return }
+                _ = pageCell?.store?.send(.load(false))
             }
         }
     }
