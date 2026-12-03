@@ -91,7 +91,7 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
             response.requestTime = 0.3
             return response
         }
-        var library = ArchiveListFeature.State(
+        let library = ArchiveListFeature.State(
             filter: SearchFilter(category: nil, filter: nil), loadOnAppear: false, currentTab: .library
         )
         library.$lastTagRefresh.withLock { $0 = Date().timeIntervalSince1970 }
@@ -160,13 +160,13 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
     @MainActor
     func testGoToPageIsIgnoredWhenPaginationIsInactive() async {
         // Pagination is off when the setting is off, and also for random sort, which has no stable pages.
-        var disabled = ArchiveListFeature.State(
+        let disabled = ArchiveListFeature.State(
             filter: SearchFilter(category: nil, filter: nil),
             loadOnAppear: false,
             currentTab: .library
         )
         disabled.$paginateArchiveList = Shared(value: false)
-        var randomSort = makePaginatedArchiveListState()
+        let randomSort = makePaginatedArchiveListState()
         randomSort.$searchSort = Shared(value: SearchSort.random.rawValue)
 
         for var initialState in [disabled, randomSort] {
@@ -519,6 +519,33 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
         XCTAssertEqual(savedThumbnail?.thumbnail, expectedThumbnail)
     }
 
+    @MainActor
+    func testSearch204SurfacesSearchEngineInitializingMessage() async throws {
+        try await configureTestServer()
+        stub(condition: isHost("localhost")
+                && isPath("/api/search")
+                && isMethodGET()) { @Sendable _ in
+            HTTPStubsResponse(data: Data(), statusCode: 204, headers: nil)
+        }
+        let database = try makeArchiveListTestDatabase()
+        let store = TestStore(initialState: makePaginatedArchiveListState()) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.appDatabase = database
+        }
+        store.timeout = .seconds(5)
+
+        let expectedMessage = LANraragiError.searchEngineInitializing.localizedDescription
+        await store.send(.load) {
+            $0.loading = true
+        }
+        await store.receive(.setErrorMessage(expectedMessage)) {
+            $0.loading = false
+            $0.errorMessage = expectedMessage
+        }
+        await store.finish()
+    }
+
 }
 
 func stubArchiveListBatchDelete(path: String, success: Int) {
@@ -549,8 +576,8 @@ struct TwoArchiveLists {
     }
 
     var body: some ReducerOf<Self> {
-        Scope(state: \.library, action: \.library) { ArchiveListFeature() }
-        Scope(state: \.search, action: \.search) { SearchFeature() }
+        Scope(\.library, action: \.library) { ArchiveListFeature() }
+        Scope(\.search, action: \.search) { SearchFeature() }
     }
 }
 
