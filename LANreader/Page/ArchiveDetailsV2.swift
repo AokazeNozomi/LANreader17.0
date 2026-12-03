@@ -1,7 +1,6 @@
 import ComposableArchitecture
 import SwiftUI
 import Logging
-import NotificationBannerSwift
 import GRDB
 import GRDBQuery
 
@@ -33,10 +32,26 @@ import GRDBQuery
             self._archive = archive
             self.cached = cached
             self.tankoubonMetadata = tankoubonMetadata
+            self.title = tankoubonMetadata?.name ?? archive.wrappedValue.name
+            self.editableTags = tankoubonMetadata?.tags ?? archive.wrappedValue.tags
+            self.readOnlyTags = tankoubonMetadata?.includedArchiveTags ?? ""
         }
 
         var isTankoubon: Bool {
             archive.id.isTankoubonArchiveId
+        }
+
+        enum DeleteTarget: Equatable {
+            case cache
+            case archive
+            case tankoubon
+        }
+
+        var deleteTarget: DeleteTarget {
+            if cached {
+                return .cache
+            }
+            return isTankoubon ? .tankoubon : .archive
         }
     }
 
@@ -56,6 +71,7 @@ import GRDBQuery
 
         case deleteButtonTapped
         case deleteSuccess
+        case tagTapped(String)
     }
 
     @Dependency(\.lanraragiService) var service
@@ -91,6 +107,7 @@ import GRDBQuery
                     await send(.setErrorMessage(error.localizedDescription))
                 }
             case .loadLocalFields:
+                guard state.editMode != .active else { return .none }
                 state.title = state.tankoubonMetadata?.name ?? state.archive.name
                 state.editableTags = state.tankoubonMetadata?.tags ?? state.archive.tags
                 state.readOnlyTags = state.tankoubonMetadata?.includedArchiveTags ?? ""
@@ -100,6 +117,22 @@ import GRDBQuery
                 return .none
             case .confirmDelete:
                 state.loading = true
+                if state.cached {
+                    return .run { [id = state.archive.id] send in
+                        let deleted = try database.deleteCache(id)
+                        guard deleted else {
+                            await send(.setErrorMessage(
+                                String(localized: "archive.cache.remove.failed")
+                            ))
+                            return
+                        }
+                        await service.removeCachedPages(archiveId: id)
+                        await send(.deleteSuccess)
+                    } catch: { [id = state.archive.id] error, send in
+                        logger.error("failed to remove archive cache, id=\(id) \(error)")
+                        await send(.setErrorMessage(error.localizedDescription))
+                    }
+                }
                 return .run { [id = state.archive.id] send in
                     let response = if id.isTankoubonArchiveId {
                         try await service.deleteTankoubon(id: id).value
@@ -118,15 +151,8 @@ import GRDBQuery
             case .loadCategory:
                 return .run { send in
                     let categories = try await service.retrieveCategories().value
-                    let items = categories.map { item in
-                        item.toCategoryItem()
-                    }.sorted { first, second in
-                        if first.pinned != "1" && second.pinned == "1" {
-                            return false
-                        } else {
-                            return true
-                        }
-                    }
+                    let items = categories.map { $0.toCategoryItem() }
+                        .sorted { $0.pinned == "1" && $1.pinned != "1" }
                     await send(.populateCategory(items))
                 } catch: { error, send in
                     logger.error("failed to load category. \(error)")
@@ -212,9 +238,14 @@ import GRDBQuery
                 state.successMessage = message
                 return .none
             case .deleteSuccess:
-                state.$archiveItems.withLock {
-                    _ = $0.remove(id: state.archive.id)
+                state.loading = false
+                if !state.cached {
+                    state.$archiveItems.withLock {
+                        _ = $0.remove(id: state.archive.id)
+                    }
                 }
+                return .none
+            case .tagTapped:
                 return .none
             case .binding:
                 return .none
@@ -229,24 +260,21 @@ struct ArchiveDetailsV2: View {
     @Environment(\.openURL) var openURL
 
     @Bindable var store: StoreOf<ArchiveDetailsFeature>
-    let onDelete: () -> Void
-    let onTagNavigation: (StoreOf<SearchFeature>) -> Void
 
-    init(
-        store: StoreOf<ArchiveDetailsFeature>,
-        onDelete: @escaping () -> Void,
-        onTagNavigation: @escaping (StoreOf<SearchFeature>) -> Void
-    ) {
+    init(store: StoreOf<ArchiveDetailsFeature>) {
         self.store = store
-        self.onDelete = onDelete
-        self.onTagNavigation = onTagNavigation
         self._thumbnailObj = Query(ThumbnailRequest(id: store.archive.id))
     }
 
     var body: some View {
-        let deleteConfirmationTitle: LocalizedStringKey = store.isTankoubon
-            ? "archive.delete.tankoubon.confirm"
-            : "archive.delete.confirm"
+        let deleteConfirmationTitle: LocalizedStringKey = switch store.deleteTarget {
+        case .cache:
+            "archive.cache.remove.message"
+        case .archive:
+            "archive.delete.confirm"
+        case .tankoubon:
+            "archive.delete.tankoubon.confirm"
+        }
 
         ScrollView {
             VStack(spacing: 22) {
@@ -306,13 +334,10 @@ struct ArchiveDetailsV2: View {
         .alert(deleteConfirmationTitle, isPresented: $store.showAlert) {
             Button("cancel", role: .cancel) { }
             Button("delete", role: .destructive) {
-                Task {
-                    await store.send(.confirmDelete).finish()
-                }
-                onDelete()
+                store.send(.confirmDelete)
             }
         } message: {
-            if store.isTankoubon {
+            if store.deleteTarget == .tankoubon {
                 Text("archive.delete.tankoubon.confirm.message")
             }
         }
@@ -323,23 +348,21 @@ struct ArchiveDetailsV2: View {
         }
         .onChange(of: store.successMessage) {
             if !store.successMessage.isEmpty {
-                let banner = NotificationBanner(
+                showNotificationBanner(
                     title: String(localized: "success"),
                     subtitle: store.successMessage,
                     style: .success
                 )
-                banner.show()
                 store.send(.setSuccessMessage(""))
             }
         }
         .onChange(of: store.errorMessage) {
             if !store.errorMessage.isEmpty {
-                let banner = NotificationBanner(
+                showNotificationBanner(
                     title: String(localized: "error"),
                     subtitle: store.errorMessage,
                     style: .danger
                 )
-                banner.show()
                 store.send(.setErrorMessage(""))
             }
         }
@@ -441,9 +464,7 @@ struct ArchiveDetailsV2: View {
         } else if groups.isEmpty {
             emptyTagsView()
         } else {
-            ForEach(groups) { group in
-                tagGroupView(group)
-            }
+            tagGroupsCard(groups)
         }
     }
 
@@ -460,16 +481,12 @@ struct ArchiveDetailsV2: View {
         } else if editableGroups.isEmpty {
             emptyTagsView()
         } else {
-            ForEach(editableGroups) { group in
-                tagGroupView(group)
-            }
+            tagGroupsCard(editableGroups)
         }
 
         if !readOnlyGroups.isEmpty {
             tagSectionHeader("archive.details.tags.included", readOnly: true)
-            ForEach(readOnlyGroups) { group in
-                tagGroupView(group, navigationEnabled: store.editMode != .active)
-            }
+            tagGroupsCard(readOnlyGroups, navigationEnabled: store.editMode != .active)
         }
     }
 
@@ -532,14 +549,19 @@ struct ArchiveDetailsV2: View {
 
     @ViewBuilder
     private func deleteButton(store: StoreOf<ArchiveDetailsFeature>) -> some View {
-        if store.editMode != .active && !store.cached {
+        if store.editMode != .active {
             Button(
                 role: .destructive,
                 action: { store.send(.deleteButtonTapped) },
                 label: {
-                    let titleKey: LocalizedStringKey = store.isTankoubon
-                        ? "archive.delete.tankoubon"
-                        : "archive.delete"
+                    let titleKey: LocalizedStringKey = switch store.deleteTarget {
+                    case .cache:
+                        "archive.cache.remove"
+                    case .archive:
+                        "archive.delete"
+                    case .tankoubon:
+                        "archive.delete.tankoubon"
+                    }
 
                     Label(titleKey, systemImage: "trash")
                         .font(.headline)
@@ -556,19 +578,17 @@ struct ArchiveDetailsV2: View {
         }
     }
 
-    private func tagGroupView(_ group: ArchiveTagGroup, navigationEnabled: Bool = true) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(group.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+    private func tagGroupsCard(_ groups: [ArchiveTagGroup], navigationEnabled: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                tagGroupRow(group, navigationEnabled: navigationEnabled)
 
-            WrappingHStack(horizontalSpacing: 4, verticalSpacing: 4) {
-                ForEach(group.tags) { tag in
-                    tagButton(tag, navigationEnabled: navigationEnabled)
+                if index < groups.count - 1 {
+                    Divider()
+                        .padding(.leading, 14)
                 }
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             Color(uiColor: .secondarySystemGroupedBackground),
@@ -578,6 +598,26 @@ struct ArchiveDetailsV2: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
         }
+    }
+
+    private func tagGroupRow(_ group: ArchiveTagGroup, navigationEnabled: Bool = true) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(group.title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+                .lineLimit(1)
+                .frame(width: 76, alignment: .leading)
+
+            WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(group.tags) { tag in
+                    tagButton(tag, navigationEnabled: navigationEnabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     private func tagButton(_ tag: ArchiveDetailsTag, navigationEnabled: Bool = true) -> some View {
@@ -634,16 +674,6 @@ struct ArchiveDetailsV2: View {
 
     private func navigateToTag(_ tag: String) {
         let normalizedTag = String(tag.trimmingCharacters(in: .whitespacesAndNewlines))
-        let searchStore = Store(initialState: SearchFeature.State.init(
-            keyword: normalizedTag,
-            archiveList: ArchiveListFeature.State(
-                filter: SearchFilter(category: nil, filter: normalizedTag),
-                loadOnAppear: true,
-                currentTab: .search
-            )
-        )) {
-            SearchFeature()
-        }
-        onTagNavigation(searchStore)
+        store.send(.tagTapped(normalizedTag))
     }
 }

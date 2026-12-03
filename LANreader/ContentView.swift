@@ -4,25 +4,66 @@ import SwiftUI
 import NotificationBannerSwift
 import Logging
 
+@MainActor
+func showNotificationBanner(title: String, subtitle: String, style: BannerStyle) {
+    let banner = FloatingNotificationBanner(title: title, subtitle: subtitle, style: style)
+    let safeAreaInsets = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .flatMap(\.windows)
+        .first(where: \.isKeyWindow)?
+        .safeAreaInsets ?? .zero
+
+    banner.show(
+        edgeInsets: notificationBannerEdgeInsets(safeAreaInsets: safeAreaInsets),
+        cornerRadius: 14
+    )
+}
+
+func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets {
+    UIEdgeInsets(
+        top: safeAreaInsets.top + 8,
+        left: safeAreaInsets.left + 8,
+        bottom: 8,
+        right: safeAreaInsets.right + 8
+    )
+}
+
 @Reducer public struct AppFeature: Sendable {
     private let logger = Logger(label: "AppFeature")
 
     @ObservableState
     public struct State: Equatable {
         @Presents var destination: Destination.State?
+        var selectedTab: TabName = .library
 
         @SharedReader(.appStorage(SettingsKey.lanraragiUrl)) var lanraragiUrl = ""
         @SharedReader(.appStorage(SettingsKey.passcode)) var storedPasscode = ""
         @SharedReader(.appStorage(SettingsKey.blurInterfaceWhenInactive)) var blurInterfaceWhenInactive = false
 
-        var tabName = "library"
+        @Shared(.archive) var archiveItems: IdentifiedArrayOf<ArchiveItem> = []
+
+        var pendingDeepLink: DeepLinkRoute?
         var successMessage = ""
         var errorMessage = ""
 
         var library = LibraryFeature.State()
         var category = CategoryFeature.State()
-        var search = SearchFeature.State()
+        var search = SearchTabFeature.State()
         var settings = SettingsFeature.State()
+
+        public init(
+            selectedTab: TabName = .library,
+            destination: Destination.State? = nil
+        ) {
+            self.selectedTab = selectedTab
+            if let destination {
+                self.destination = destination
+            } else if !self.storedPasscode.isEmpty {
+                self.destination = .lockScreen(LockScreenFeature.State(lockState: .normal))
+            } else if self.lanraragiUrl.isEmpty {
+                self.destination = .login(LANraragiConfigFeature.State())
+            }
+        }
     }
 
     public enum Action: BindableAction {
@@ -32,11 +73,13 @@ import Logging
 
         case library(LibraryFeature.Action)
         case category(CategoryFeature.Action)
-        case search(SearchFeature.Action)
+        case search(SearchTabFeature.Action)
         case settings(SettingsFeature.Action)
 
-        case showLogin
+        case selectTab(TabName)
         case showLockScreen
+        case openURL(URL)
+        case deepLinkArchiveLoaded(ArchiveItem, cached: Bool)
         case queueUrlDownload(URL)
         case setErrorMessage(String)
         case setSuccessMessage(String)
@@ -55,7 +98,7 @@ import Logging
             CategoryFeature()
         }
         Scope(\.search, action: \.search) {
-            SearchFeature()
+            SearchTabFeature()
         }
         Scope(\.settings, action: \.settings) {
             SettingsFeature()
@@ -63,36 +106,45 @@ import Logging
 
         Reduce { state, action in
             switch action {
-            case .showLogin:
-                state.destination = .login(LANraragiConfigFeature.State())
+            case let .selectTab(tab):
+                state.selectedTab = tab
                 return .none
             case .showLockScreen:
                 state.destination = .lockScreen(
                     LockScreenFeature.State(lockState: .normal)
                 )
                 return .none
+            case .destination(.dismiss):
+                guard let route = state.pendingDeepLink else {
+                    return .none
+                }
+                return openDeepLink(route, state: &state)
+            case let .openURL(url):
+                switch DeepLink(url: url) {
+                case let .read(archiveId, preferCached):
+                    return loadDeepLinkArchive(id: archiveId, preferCached: preferCached)
+                case let .search(query):
+                    return openOrQueueDeepLink(.search(query: query), state: &state)
+                case let .download(downloadURL):
+                    return .send(.queueUrlDownload(downloadURL))
+                case nil:
+                    logger.warning("ignored unsupported link. url=\(url)")
+                    return .none
+                }
+            case let .deepLinkArchiveLoaded(archive, cached):
+                if !cached {
+                    state.$archiveItems.withLock { _ = $0.updateOrAppend(archive) }
+                }
+                return openOrQueueDeepLink(.reader(archive, cached: cached), state: &state)
             case let .queueUrlDownload(url):
                 return .run { send in
-                    var comp = URLComponents(url: url, resolvingAgainstBaseURL: false)!
-                    comp.scheme = "https"
-                    let urlToDownload = try comp.asURL().absoluteString
-                    let response = try await service.queueUrlDownload(downloadUrl: urlToDownload).value
-                    if response.success != 1 {
+                    let response = try await service.queueUrlDownload(downloadUrl: url.absoluteString).value
+                    guard var downloadJob = response.toQueuedDownloadJob(lastUpdate: Date()) else {
                         await send(.setErrorMessage(String(localized: "error.download.queue")))
-                    } else {
-                        var downloadJob = DownloadJob(
-                            id: response.job,
-                            url: response.url,
-                            title: "",
-                            isActive: true,
-                            isSuccess: false,
-                            isError: false,
-                            message: "",
-                            lastUpdate: Date()
-                        )
-                        try database.saveDownloadJob(&downloadJob)
-                        await send(.setSuccessMessage(String(localized: "download.queue.success")))
+                        return
                     }
+                    try database.saveDownloadJob(&downloadJob)
+                    await send(.setSuccessMessage(String(localized: "download.queue.success")))
                 } catch: { error, send in
                     logger.error("failed to queue url to download. url=\(url) \(error)")
                     await send(.setErrorMessage(error.localizedDescription))
@@ -108,6 +160,66 @@ import Logging
             }
         }
         .ifLet(\.$destination, action: \.destination)
+    }
+
+    private func openOrQueueDeepLink(
+        _ route: DeepLinkRoute,
+        state: inout State
+    ) -> Effect<Action> {
+        guard state.destination == nil else {
+            state.pendingDeepLink = route
+            return .none
+        }
+        return openDeepLink(route, state: &state)
+    }
+
+    private func openDeepLink(
+        _ route: DeepLinkRoute,
+        state: inout State
+    ) -> Effect<Action> {
+        state.pendingDeepLink = nil
+        switch route {
+        case let .reader(archive, cached):
+            state.selectedTab = .library
+            return .send(.library(.openDeepLinkReader(archive, cached: cached)))
+        case let .search(query):
+            state.selectedTab = .search
+            return .send(.search(.openDeepLinkSearch(query)))
+        }
+    }
+
+    private func loadDeepLinkArchive(id: String, preferCached: Bool) -> Effect<Action> {
+        .run { send in
+            if preferCached, let cache = try? database.readCache(id), cache.cached {
+                await send(.deepLinkArchiveLoaded(cache.toArchiveItem(), cached: true))
+                return
+            }
+            do {
+                let archive = if id.isTankoubonArchiveId {
+                    try await tankoubonArchiveItem(id: id)
+                } else {
+                    try await service.retrieveArchiveMetadata(id: id).value.toArchiveItem()
+                }
+                await send(.deepLinkArchiveLoaded(archive, cached: false))
+            } catch {
+                logger.error("failed to open archive from link. id=\(id) \(error)")
+                await send(.setErrorMessage(String(localized: "error.deeplink.archive")))
+            }
+        }
+    }
+
+    private func tankoubonArchiveItem(id: String) async throws -> ArchiveItem {
+        let tankoubon = try await service.retrieveFullTankoubon(id: id).value.result
+        return ArchiveItem(
+            id: tankoubon.id,
+            name: tankoubon.name ?? "",
+            extension: "",
+            tags: tankoubon.tags ?? "",
+            isNew: false,
+            progress: tankoubon.progress ?? 0,
+            pagecount: tankoubon.fullData?.reduce(0) { $0 + $1.pagecount } ?? 0,
+            dateAdded: nil
+        )
     }
 
     @Reducer
@@ -136,18 +248,6 @@ struct ContentView: View {
         UIAppTabView(store: store)
             .ignoresSafeArea()
             .modifier(Covers(store: store))
-            .onAppear {
-                if store.lanraragiUrl.isEmpty != false {
-                    store.send(.showLogin)
-                }
-            }
-            .onAppear {
-                if !store.storedPasscode.isEmpty {
-                    _ = withTransaction(self.noAnimationTransaction) {
-                        store.send(.showLockScreen)
-                    }
-                }
-            }
             .onChange(of: scenePhase) {
                 if !store.storedPasscode.isEmpty && scenePhase != .active && store.destination == nil {
                     _ = withTransaction(self.noAnimationTransaction) {
@@ -156,27 +256,25 @@ struct ContentView: View {
                 }
             }
             .onOpenURL { url in
-                store.send(.queueUrlDownload(url))
+                store.send(.openURL(url))
             }
             .onChange(of: store.errorMessage) {
                 if !store.errorMessage.isEmpty {
-                    let banner = NotificationBanner(
+                    showNotificationBanner(
                         title: String(localized: "error"),
                         subtitle: store.errorMessage,
                         style: .danger
                     )
-                    banner.show()
                     store.send(.setErrorMessage(""))
                 }
             }
             .onChange(of: store.successMessage) {
                 if !store.successMessage.isEmpty {
-                    let banner = NotificationBanner(
+                    showNotificationBanner(
                         title: String(localized: "success"),
                         subtitle: store.successMessage,
                         style: .success
                     )
-                    banner.show()
                     store.send(.setSuccessMessage(""))
                 }
             }

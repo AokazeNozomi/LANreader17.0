@@ -1,17 +1,13 @@
-import ComposableArchitecture
 import SwiftUI
 
 struct SupportSettings: View {
-    @Environment(NavigationHelper.self) private var navigation
+    let onSupportTap: () -> Void
+    let onFeedbackTap: () -> Void
+    let onLogTap: () -> Void
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        Button {
-            let store = Store(initialState: SupportFeature.State()) {
-                SupportFeature()
-            }
-            navigation.push(UISupportViewController(store: store))
-        } label: {
+        Button(action: onSupportTap) {
             HStack {
                 Text("settings.support.title")
                 Spacer()
@@ -40,26 +36,18 @@ struct SupportSettings: View {
         }
         .foregroundStyle(.primary)
         .padding()
-        Button {
-            let issueURL = URL(string: "https://github.com/Doraemoe/LANreader/issues/new")!
-            openURL(issueURL)
-        } label: {
+        Button(action: onFeedbackTap) {
             HStack {
                 Text("settings.support.reportIssue")
                 Spacer()
-                Image(systemName: "arrow.up.right")
+                Image(systemName: "chevron.right")
                     .foregroundStyle(.secondary)
                     .font(.footnote)
             }
         }
         .foregroundStyle(.primary)
         .padding()
-        Button {
-            let store = Store(initialState: LogFeature.State()) {
-                LogFeature()
-            }
-            navigation.push(UILogViewController(store: store))
-        } label: {
+        Button(action: onLogTap) {
             HStack {
                 Text("settings.debug.log")
                 Spacer()

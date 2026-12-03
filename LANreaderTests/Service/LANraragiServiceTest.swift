@@ -2,14 +2,16 @@
 // Created on 7/10/20.
 //
 
+import Alamofire
 import XCTest
+import os
 import OHHTTPStubs
 import OHHTTPStubsSwift
 import SwiftUI
 @testable import LANreader
 
 // swiftlint:disable type_body_length file_length
-class LANraragiServiceTest: XCTestCase {
+class LANraragiServiceTest: LANreaderTestCase {
 
     private let url = "https://localhost"
     private let apiKey = "apiKey"
@@ -19,103 +21,423 @@ class LANraragiServiceTest: XCTestCase {
     private var service: LANraragiService!
 
     override func setUp() async throws {
+        try await super.setUp()
         UserDefaults.standard.set(url, forKey: SettingsKey.lanraragiUrl)
         UserDefaults.standard.set(apiKey, forKey: SettingsKey.lanraragiApiKey)
         service = LANraragiService.shared
     }
 
     override func tearDownWithError() throws {
-        UserDefaults.resetStandardUserDefaults()
         HTTPStubs.removeAllStubs()
     }
 
     func testGetServerInfo() async throws {
+        // Verification signs the request with the key being entered, not the one already saved.
         stub(condition: isHost("localhost")
                 && isPath("/api/info")
                 && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
+                && hasHeaderNamed("Authorization", value: "Bearer bmV3S2V5")) { _ in
             HTTPStubsResponse(
                     fileAtPath: OHPathForFile("ServerInfoResponse.json", type(of: self))!,
                     statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.verifyClient(url: url, apiKey: apiKey)
+        let actual = try await service.verifyClient(url: url, apiKey: "newKey")
         XCTAssertEqual(actual.archivesPerPage, 100)
         XCTAssertEqual(actual.debugMode, false)
         XCTAssertEqual(actual.hasPassword, true)
     }
 
-    func testGetServerInfoUnauthorized() async throws {
+    func testGetServerInfoDecodesLegacyIntegerBooleansAndAuthProgress() async throws {
+        let legacyBody = Data("""
+        {
+          "archives_per_page": 50,
+          "authenticated_progress": 1,
+          "debug_mode": 0,
+          "has_password": 1,
+          "motd": "",
+          "name": "Legacy",
+          "nofun_mode": 0,
+          "server_tracks_progress": 0,
+          "version": "0.8.9",
+          "version_name": "Legacy"
+        }
+        """.utf8)
         stub(condition: isHost("localhost")
                 && isPath("/api/info")
+                && isMethodGET()) { _ in
+            HTTPStubsResponse(
+                data: legacyBody,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        let actual = try await service.verifyClient(url: url, apiKey: "newKey")
+        XCTAssertEqual(actual.archivesPerPage, 50)
+        XCTAssertEqual(actual.authenticatedProgress, true)
+        XCTAssertEqual(actual.debugMode, false)
+        XCTAssertEqual(actual.hasPassword, true)
+        XCTAssertEqual(actual.nofunMode, false)
+        XCTAssertEqual(actual.serverTracksProgress, false)
+        XCTAssertTrue(actual.supportsServerProgress(apiKey: "newKey"))
+        XCTAssertFalse(actual.supportsServerProgress(apiKey: ""))
+    }
+
+    func testStartupCheckRefreshesServerProgressPreference() async throws {
+        UserDefaults.standard.set(false, forKey: SettingsKey.serverProgress)
+        UserDefaults.standard.set(url, forKey: SettingsKey.lanraragiUrl)
+        UserDefaults.standard.set(apiKey, forKey: SettingsKey.lanraragiApiKey)
+
+        let body = Data("""
+        {
+          "archives_per_page": 100,
+          "authenticated_progress": true,
+          "debug_mode": false,
+          "has_password": true,
+          "motd": "",
+          "name": "LANraragi",
+          "nofun_mode": false,
+          "server_tracks_progress": false,
+          "version": "0.9.80",
+          "version_name": "Test"
+        }
+        """.utf8)
+        stub(condition: isHost("localhost")
+                && isPath("/api/info")
+                && isMethodGET()) { _ in
+            HTTPStubsResponse(
+                data: body,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        await service.checkServerVersionAtStartup()
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: SettingsKey.serverProgress))
+
+        UserDefaults.standard.set("", forKey: SettingsKey.lanraragiApiKey)
+        await service.checkServerVersionAtStartup()
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: SettingsKey.serverProgress))
+    }
+
+    func testVerifyingAnotherServerSendsLaterRequestsThereWithItsKey() async throws {
+        try await configureVerifiedClient()
+        stub(condition: isHost("other.example")
+                && isPath("/api/info")
                 && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
+                && hasHeaderNamed("Authorization", value: "Bearer bmV3S2V5")) { _ in
+            HTTPStubsResponse(
+                    fileAtPath: OHPathForFile("ServerInfoResponse.json", type(of: self))!,
+                    statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+        stub(condition: isHost("other.example")
+                && isPath("/api/categories")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer bmV3S2V5")) { _ in
+            HTTPStubsResponse(data: Data("[]".utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        _ = try await service.verifyClient(url: "https://other.example", apiKey: "newKey")
+        let categories = try await service.retrieveCategories().value
+
+        XCTAssertTrue(categories.isEmpty)
+        // The service is shared, so point it back at the test server for later tests.
+        try await configureVerifiedClient()
+    }
+
+    func testGetServerInfoUnauthorized() async throws {
+        try await configureVerifiedClient()
+        stub(condition: isHost("other.example")
+                && isPath("/api/info")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer d3JvbmdLZXk=")) { _ in
             HTTPStubsResponse(
                     fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
                     statusCode: 401, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try? await service.verifyClient(url: url, apiKey: apiKey)
-        XCTAssertNil(actual)
+        do {
+            _ = try await service.verifyClient(url: "https://other.example", apiKey: "wrongKey")
+            XCTFail("Expected an unauthorized server to fail verification")
+        } catch {
+            XCTAssertEqual((error as? AFError)?.responseCode, 401)
+        }
+
+        // A failed verification keeps using the server and key that already work.
+        stub(condition: isHost("localhost")
+                && isPath("/api/categories")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
+            HTTPStubsResponse(data: Data("[]".utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+        let categories = try await service.retrieveCategories().value
+        XCTAssertTrue(categories.isEmpty)
     }
 
-    func testRetrieveArchiveIndex() async throws {
+    func testStampSupportStartsWithServerVersionZeroNineEighty() async {
+        await service.updateServerCapabilities(serverVersion: "0.9.79")
+        let unsupported = await service.supportsStamps
+        XCTAssertEqual(unsupported, false)
+
+        await service.updateServerCapabilities(serverVersion: "0.9.80")
+        let supported = await service.supportsStamps
+        XCTAssertEqual(supported, true)
+    }
+
+    func testChapterMutationSupportStartsWithServerVersionZeroNineSeventy() async {
+        await service.updateServerCapabilities(serverVersion: "0.9.69")
+        let unsupported = await service.supportsChapterMutations
+        XCTAssertEqual(unsupported, false)
+
+        await service.updateServerCapabilities(serverVersion: "0.9.70")
+        let supported = await service.supportsChapterMutations
+        XCTAssertEqual(supported, true)
+    }
+
+    func testSearchArchiveDecodesArchiveWithoutTags() async throws {
         try await configureVerifiedClient()
 
+        // Archives with no tags come back from the server without a `tags` key.
         stub(condition: isHost("localhost")
-                && isPath("/api/archives")
+                && isPath("/api/search")
                 && isMethodGET()
                 && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("ArchiveIndexResponse.json", type(of: self))!,
-                    statusCode: 200, headers: ["Content-Type": "application/json"])
+                jsonObject: [
+                    "data": [[
+                        "arcid": "abcd1234", "extension": "zip", "isnew": "false",
+                        "title": "title", "pagecount": 18, "progress": 4
+                    ]],
+                    "draw": 0, "recordsFiltered": 1, "recordsTotal": 1
+                ],
+                statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.retrieveArchiveIndex().value
-
-        XCTAssertNotNil(actual)
-        XCTAssertEqual(actual.count, 1)
-        XCTAssertEqual(actual[0].arcid, "abcd1234")
-        XCTAssertEqual(actual[0].isnew, "false")
-        XCTAssertEqual(actual[0].tags, "artist:abc, language:def, parody:ghi, category:jkl")
-        XCTAssertEqual(actual[0].title, "title")
+        let actual = try await service.searchArchive()
+        XCTAssertEqual(actual.data.map(\.arcid), ["abcd1234"])
+        XCTAssertNil(actual.data[0].tags)
+        XCTAssertEqual(actual.data[0].title, "title")
     }
 
-    func testRetrieveArchiveIndexUnauthorized() async throws {
+    func testSearchArchiveThrowsInitializingErrorOn204() async throws {
         try await configureVerifiedClient()
 
         stub(condition: isHost("localhost")
-                && isPath("/api/archives")
-                && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
-                    statusCode: 401, headers: ["Content-Type": "application/json"])
+                && isPath("/api/search")
+                && isMethodGET()) { _ in
+            HTTPStubsResponse(data: Data(), statusCode: 204, headers: nil)
         }
 
-        let actual = try? await service.retrieveArchiveIndex().value
-        XCTAssertNil(actual)
+        do {
+            _ = try await service.searchArchive()
+            XCTFail("Expected 204 response to throw searchEngineInitializing")
+        } catch let error as LANraragiError {
+            XCTAssertEqual(error, .searchEngineInitializing)
+        }
     }
 
-    func testRetrieveArchiveIndexNullTags() async throws {
+    func testRetrieveStampsUsesOneBasedPagePath() async throws {
+        try await configureVerifiedClient()
+
+        let response = Data("""
+        {
+          "result": [
+            {
+              "id": "STAMPS_3_1777224824662",
+              "position": "12.5,34",
+              "content": "Translation note"
+            }
+          ]
+        }
+        """.utf8)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/\(archiveId)/stamps/3")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
+            HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        let actual = try await service.retrieveStamps(id: archiveId, page: 3).value
+
+        XCTAssertEqual(
+            actual.result,
+            [
+                ArchiveStamp(
+                    id: "STAMPS_3_1777224824662",
+                    position: "12.5,34",
+                    content: "Translation note"
+                )
+            ]
+        )
+    }
+
+    func testRetrieveStampedPagesDecodesPageNumbers() async throws {
+        try await configureVerifiedClient()
+        let response = Data(#"{"result":["1","3","5"]}"#.utf8)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/\(archiveId)/stamps")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { @Sendable _ in
+            HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        let actual = try await service.retrieveStampedPages(id: archiveId).value
+        XCTAssertEqual(actual.pages, [1, 3, 5])
+    }
+
+    func testRetrieveStampedPagesDecodesEmptyResult() async throws {
+        try await configureVerifiedClient()
+        let response = Data(#"{"result":[]}"#.utf8)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/\(archiveId)/stamps")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { @Sendable _ in
+            HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        let actual = try await service.retrieveStampedPages(id: archiveId).value
+        XCTAssertTrue(actual.pages.isEmpty)
+    }
+
+    func testAddStampUsesPutQueryContract() async throws {
+        try await configureVerifiedClient()
+
+        let response = Data("""
+        {
+          "operation": "add_stamp",
+          "stamp_id": "STAMPS_3_1777224824662",
+          "success": 1
+        }
+        """.utf8)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/\(archiveId)/stamps/3")
+                && containsQueryParams([
+                    "content": "Translation note",
+                    "position": "12.5,34.0"
+                ])
+                && isMethodPUT()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")
+                && { $0.ohhttpStubs_httpBody == nil }) { _ in
+            HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        let actual = try await service.addStamp(
+            id: archiveId,
+            page: 3,
+            content: "Translation note",
+            position: "12.5,34.0"
+        ).value
+
+        XCTAssertEqual(
+            actual,
+            AddStampResponse(
+                stampId: "STAMPS_3_1777224824662",
+                success: 1
+            )
+        )
+    }
+
+    func testAddArchiveChapterUsesPutQueryContract() async throws {
         try await configureVerifiedClient()
 
         stub(condition: isHost("localhost")
-                && isPath("/api/archives")
-                && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
+                && isPath("/api/archives/\(archiveId)/toc")
+                && containsQueryParams([
+                    "page": "3",
+                    "title": "Chapter & notes"
+                ])
+                && isMethodPUT()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")
+                && { $0.ohhttpStubs_httpBody == nil }) { _ in
             HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("ArchiveIndexResponseNullTags.json", type(of: self))!,
-                    statusCode: 200, headers: ["Content-Type": "application/json"])
+                data: Data("{\"operation\":\"update_toc\",\"success\":1}".utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
         }
 
-        let actual = try await service.retrieveArchiveIndex().value
-        XCTAssertNotNil(actual)
-        XCTAssertEqual(actual.count, 1)
-        XCTAssertEqual(actual[0].arcid, "abcd1234")
-        XCTAssertEqual(actual[0].isnew, "false")
-        XCTAssertEqual(actual[0].tags, nil)
-        XCTAssertEqual(actual[0].title, "title")
+        let actual = try await service.addArchiveChapter(
+            id: archiveId,
+            page: 3,
+            title: "Chapter & notes"
+        ).value
+
+        XCTAssertEqual(actual.success, 1)
+    }
+
+    func testDeleteArchiveChapterUsesDeleteQueryContract() async throws {
+        try await configureVerifiedClient()
+
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/\(archiveId)/toc")
+                && containsQueryParams(["page": "3"])
+                && isMethodDELETE()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")
+                && { $0.ohhttpStubs_httpBody == nil }) { _ in
+            HTTPStubsResponse(
+                data: Data("{\"operation\":\"remove_toc\",\"success\":1}".utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        let actual = try await service.deleteArchiveChapter(id: archiveId, page: 3).value
+
+        XCTAssertEqual(actual.success, 1)
+    }
+
+    func testUpdateStampUsesPutQueryContract() async throws {
+        try await configureVerifiedClient()
+
+        let stampId = "STAMPS_3_1777224824662"
+        stub(condition: isHost("localhost")
+                && isPath("/api/stamps/\(stampId)")
+                && containsQueryParams(["content": "Updated note & detail"])
+                && isMethodPUT()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")
+                && { $0.ohhttpStubs_httpBody == nil }) { _ in
+            HTTPStubsResponse(
+                data: Data("""
+                {
+                  "operation": "update_stamp",
+                  "success": 1
+                }
+                """.utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        let actual = try await service.updateStamp(id: stampId, content: "Updated note & detail").value
+
+        XCTAssertEqual(actual.success, 1)
+    }
+
+    func testDeleteStampUsesDeleteContract() async throws {
+        try await configureVerifiedClient()
+
+        let stampId = "STAMPS_3_1777224824662"
+        stub(condition: isHost("localhost")
+                && isPath("/api/stamps/\(stampId)")
+                && isMethodDELETE()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")
+                && { $0.ohhttpStubs_httpBody == nil }) { _ in
+            HTTPStubsResponse(
+                data: Data("""
+                {
+                  "operation": "delete_stamp",
+                  "success": 1
+                }
+                """.utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        let actual = try await service.deleteStamp(id: stampId).value
+
+        XCTAssertEqual(actual.success, 1)
     }
 
     func testRetrieveArchiveThumbnailReturnsImageData() async throws {
@@ -179,27 +501,47 @@ class LANraragiServiceTest: XCTestCase {
         XCTAssertEqual(actual, expected)
     }
 
-    func testRetrieveGeneratedArchiveThumbnailReturnsNilWhenNotReady() async throws {
+    /// A download cancelled partway keeps its 200 status and part of the image. Returning those bytes
+    /// saved slider previews that showed only the top of the page.
+    func testCancelledThumbnailDownloadThrowsInsteadOfReturningPartOfTheImage() async throws {
         try await configureVerifiedClient()
-
+        let imageData = Data(repeating: 0xAB, count: 200_000)
         stub(condition: isHost("localhost")
                 && isPath("/api/archives/id/thumbnail")
-                && containsQueryParams([
-                    "cachebust": "100",
-                    "no_fallback": "true",
-                    "page": "5"
-                ])
-                && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                data: Data(),
-                statusCode: 202,
-                headers: ["Content-Type": "application/json"]
-            )
+                && isMethodGET()) { _ in
+            // Headers arrive at once; the body takes three seconds.
+            HTTPStubsResponse(data: imageData, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
+                .requestTime(0, responseTime: 3)
+        }
+        let service = try XCTUnwrap(service)
+
+        let download = Task {
+            try await service.retrieveGeneratedArchiveThumbnail(id: "id", page: 5, cacheBust: 99)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        download.cancel()
+
+        do {
+            let data = try await download.value
+            XCTFail("Expected the cancelled download to throw, got \(data?.count ?? 0) of \(imageData.count) bytes")
+        } catch {}
+    }
+
+    /// Background preview downloads must not use the network in Low Data Mode.
+    func testBackgroundThumbnailDownloadIsNotAllowedInLowDataMode() async throws {
+        try await configureVerifiedClient()
+        let requests = OSAllocatedUnfairLock(initialState: [Bool]())
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/id/thumbnail")
+                && isMethodGET()) { request in
+            requests.withLock { $0.append(request.allowsConstrainedNetworkAccess) }
+            return HTTPStubsResponse(data: Data([0xFF]), statusCode: 200, headers: ["Content-Type": "image/jpeg"])
         }
 
-        let actual = try await service.retrieveGeneratedArchiveThumbnail(id: "id", page: 5, cacheBust: 100)
-        XCTAssertNil(actual)
+        _ = try await service.retrieveGeneratedArchiveThumbnail(id: "id", page: 5, cacheBust: 99)
+        _ = try await service.retrieveGeneratedArchiveThumbnail(id: "id", page: 5, cacheBust: 99, background: true)
+
+        XCTAssertEqual(requests.withLock { $0 }, [true, false])
     }
 
     func testUpdateArchiveThumbnailSendsPageAsQueryParameter() async throws {
@@ -310,7 +652,10 @@ class LANraragiServiceTest: XCTestCase {
 
         stub(condition: isHost("localhost")
                 && isPath("/api/search")
-                && containsQueryParams(["category": "SET_12345678"])
+                && hasExactQuery([
+                    "category": "SET_12345678", "filter": "artist:test", "start": "100",
+                    "sortby": "date_added", "order": "desc", "groupby_tanks": "true"
+                ])
                 && isMethodGET()
                 && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(
@@ -318,7 +663,10 @@ class LANraragiServiceTest: XCTestCase {
                     statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.searchArchive(category: "SET_12345678").value
+        let actual = try await service.searchArchive(
+            category: "SET_12345678", filter: "artist:test", start: "100",
+            sortby: "date_added", order: "desc", groupByTanks: true
+        )
         XCTAssertNotNil(actual)
         XCTAssertEqual(actual.data.count, 1)
         XCTAssertEqual(actual.draw, 0)
@@ -368,52 +716,55 @@ class LANraragiServiceTest: XCTestCase {
             HTTPStubsResponse(data: body, statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.searchArchive(category: "SET_12345678", groupByTanks: false).value
+        let actual = try await service.searchArchive(category: "SET_12345678", groupByTanks: false)
         XCTAssertEqual(actual.data[0].arcid, tankId)
         XCTAssertEqual(actual.data[0].archiveCount, 2)
         XCTAssertEqual(actual.data[0].extension, ".tank")
     }
 
-    func testSearchArchiveIndexUnauthorized() async throws {
-        try await configureVerifiedClient()
-
-        stub(condition: isHost("localhost")
-                && isPath("/api/search")
-                && containsQueryParams(["category": "SET_12345678"])
-                && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
-                    statusCode: 401, headers: ["Content-Type": "application/json"])
-        }
-
-        let actual = try? await service.searchArchive(category: "SET_12345678").value
-        XCTAssertNil(actual)
-    }
-
-    func testRetrieveTankoubonMetadata() async throws {
+    func testCreateTankoubonWithOrderedArchives() async throws {
         try await configureVerifiedClient()
 
         let tankId = self.tankId
-        let archiveId = self.archiveId
-        let tankBody = Data("""
-        {
-          "id": "\(tankId)",
-          "name": "Tank",
-          "summary": "Summary",
-          "tags": "artist:test",
-          "archives": ["\(archiveId)"],
-          "progress": 3
+        let archives = [archiveId, String(archiveId.reversed())]
+        stub(condition: isHost("localhost")
+                && isPath("/api/tankoubons")
+                && isMethodPUT()) { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer YXBpS2V5")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix(
+                "application/x-www-form-urlencoded"
+            ) == true)
+            let body = request.ohhttpStubs_httpBody.flatMap { String(data: $0, encoding: .utf8) }
+            let name = URLComponents(string: "?\(body ?? "")")?.queryItems?.first { $0.name == "name" }?.value
+            XCTAssertEqual(name, "New Tank")
+            return HTTPStubsResponse(
+                data: Data("{\"operation\":\"create_tankoubon\",\"tankoubon_id\":\"\(tankId)\",\"success\":1}".utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
         }
-        """.utf8)
-        stub(condition: isHost("localhost") && isPath("/api/tankoubons/\(tankId)")) { _ in
-            HTTPStubsResponse(data: tankBody, statusCode: 200, headers: nil)
+        stub(condition: isHost("localhost")
+                && isPath("/api/tankoubons/\(tankId)")
+                && isMethodPUT()) { request in
+            let body = request.ohhttpStubs_httpBody.flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }
+            XCTAssertEqual(body?["archives"] as? [String], archives)
+            XCTAssertNil(body?["metadata"])
+            return HTTPStubsResponse(
+                data: Data("{\"success\":1}".utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
         }
 
-        let tank = try await service.retrieveTankoubon(id: tankId).value
+        let created = try await service.createTankoubon(name: "New Tank").value
+        let updated = try await service.updateTankoubon(
+            id: try XCTUnwrap(created.tankoubonId), archives: archives
+        ).value
 
-        XCTAssertEqual(tank.id, tankId)
-        XCTAssertEqual(tank.archives, [archiveId])
+        XCTAssertEqual(created.success, 1)
+        XCTAssertEqual(updated.success, 1)
     }
 
     func testRetrieveFullTankoubonAndThumbnail() async throws {
@@ -451,12 +802,16 @@ class LANraragiServiceTest: XCTestCase {
 
         stub(condition: isHost("localhost")
                 && isPath("/api/tankoubons/\(tankId)/full")
-                && containsQueryParams(["page": "-1"])) { _ in
+                && containsQueryParams(["page": "-1"])
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(data: fullBody, statusCode: 200, headers: nil)
         }
         stub(condition: isHost("localhost")
                 && isPath("/api/tankoubons/\(tankId)/thumbnail")
-                && containsQueryParams(["no_fallback": "true"])) { _ in
+                && containsQueryParams(["no_fallback": "true"])
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(data: imageData, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
         }
 
@@ -476,12 +831,17 @@ class LANraragiServiceTest: XCTestCase {
         stub(condition: isHost("localhost")
                 && isPath("/api/tankoubons/\(tankId)")
                 && isMethodPUT()
-                && hasHeaderNamed("Content-Type", value: "application/json")) { _ in
+                && hasHeaderNamed("Content-Type", value: "application/json")
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")
+                && hasJSONBody([
+                    "metadata": ["name": "Tank", "summary": "Summary", "tags": "artist:test", "append": false]
+                ])) { _ in
             HTTPStubsResponse(data: successBody, statusCode: 200, headers: nil)
         }
         stub(condition: isHost("localhost")
                 && isPath("/api/tankoubons/\(tankId)")
-                && isMethodDELETE()) { _ in
+                && isMethodDELETE()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(data: successBody, statusCode: 200, headers: nil)
         }
 
@@ -505,11 +865,15 @@ class LANraragiServiceTest: XCTestCase {
         stub(condition: isHost("localhost")
                 && isPath("/api/tankoubons/\(tankId)/thumbnail")
                 && containsQueryParams(["page": "4"])
-                && isMethodPUT()) { _ in
+                && isMethodPUT()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             let body = Data("{ \"operation\": \"update_tankoubon_thumbnail\", \"success\": 1 }".utf8)
             return HTTPStubsResponse(data: body, statusCode: 200, headers: nil)
         }
-        stub(condition: isHost("localhost") && isPath("/api/tankoubons/\(tankId)/progress/5")) { _ in
+        stub(condition: isHost("localhost")
+                && isPath("/api/tankoubons/\(tankId)/progress/5")
+                && isMethodPUT()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             let body = Data("""
             { "id": "\(tankId)", "operation": "update_tank_progress",
               "page": 5, "lastreadtime": 123943543, "success": 1 }
@@ -554,67 +918,12 @@ class LANraragiServiceTest: XCTestCase {
         XCTAssertEqual(actual[1].search, "keyword")
     }
 
-    func testRetrieveCategoriesUnauthorized() async throws {
-        try await configureVerifiedClient()
-
-        stub(condition: isHost("localhost")
-                && isPath("/api/categories")
-                && isMethodGET()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
-                    statusCode: 401, headers: ["Content-Type": "application/json"])
-        }
-
-        let actual = try? await service.retrieveCategories().value
-        XCTAssertNil(actual)
-    }
-
-    func testUpdateCategory() async throws {
-        try await configureVerifiedClient()
-
-        stub(condition: isHost("localhost")
-                && isPath("/api/categories/SET_12345678")
-                && isMethodPUT()
-                && hasBody(Data("name=name&pinned=0&search=search".utf8))
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UpdateSearchCategoryResponse.json", type(of: self))!,
-                    statusCode: 200, headers: ["Content-Type": "application/json"])
-        }
-
-        let item = CategoryItem(id: "SET_12345678", name: "name", archives: [],
-                                search: "search", pinned: "0")
-
-        let actual = try await service.updateCategory(item: item).value
-        XCTAssertEqual(actual.success, 1)
-    }
-
-    func testUpdateCategoryUnauthorized() async throws {
-        try await configureVerifiedClient()
-
-        stub(condition: isHost("localhost")
-                && isPath("/api/categories/SET_12345678")
-                && isMethodPUT()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
-                    statusCode: 401, headers: ["Content-Type": "application/json"])
-        }
-
-        let item = CategoryItem(id: "SET_12345678", name: "name", archives: [],
-                                search: "search", pinned: "0")
-
-        let actual = try? await service.updateCategory(item: item).value
-        XCTAssertNil(actual)
-    }
-
     func testExtractArchive() async throws {
         try await configureVerifiedClient()
 
         stub(condition: isHost("localhost")
-                && isPath("/api/archives/1/extract")
-                && isMethodPOST()
+                && isPath("/api/archives/1/files")
+                && isMethodGET()
                 && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(
                     fileAtPath: OHPathForFile("ArchiveExtractResponse.json", type(of: self))!, statusCode: 200,
@@ -627,53 +936,20 @@ class LANraragiServiceTest: XCTestCase {
         XCTAssertEqual(actual.pages[0], "./api/archives/abc123/page?path=def456/001.jpg")
     }
 
-    func testExtractArchiveUnauthorized() async throws {
-        try await configureVerifiedClient()
+    func testExtractArchiveUsesLegacyEndpointOnOldServers() async throws {
+        try await configureTestServer(version: TestServer.legacyVersion)
 
         stub(condition: isHost("localhost")
                 && isPath("/api/archives/1/extract")
                 && isMethodPOST()
                 && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
-                    statusCode: 401, headers: ["Content-Type": "application/json"])
+                    fileAtPath: OHPathForFile("ArchiveExtractResponse.json", type(of: self))!, statusCode: 200,
+                    headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try? await service.extractArchive(id: "1").value
-        XCTAssertNil(actual)
-    }
-
-    func testClearNewFlag() async throws {
-        try await configureVerifiedClient()
-
-        stub(condition: isHost("localhost")
-                && isPath("/api/archives/id/isnew")
-                && isMethodDELETE()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("ClearNewFlagResponse.json", type(of: self))!,
-                    statusCode: 200, headers: ["Content-Type": "application/json"])
-        }
-
-        let actual = try await service.clearNewFlag(id: "id").value
-        let expected = try FileUtils.readJsonFile(filename: "ClearNewFlagResponse")
-        XCTAssertEqual(actual, expected)
-    }
-
-    func testClearNewFlagUnauthorized() async throws {
-        try await configureVerifiedClient()
-
-        stub(condition: isHost("localhost")
-                && isPath("/api/archives/id/isnew")
-                && isMethodDELETE()
-                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
-            HTTPStubsResponse(
-                    fileAtPath: OHPathForFile("UnauthorizedResponse.json", type(of: self))!,
-                    statusCode: 401, headers: ["Content-Type": "application/json"])
-        }
-
-        let actual = try? await service.clearNewFlag(id: "id").value
-        XCTAssertNil(actual)
+        let actual = try await service.extractArchive(id: "1").value
+        XCTAssertEqual(actual.pages, ["./api/archives/abc123/page?path=def456/001.jpg"])
     }
 
     func testUpdateArchiveMetadata() async throws {
@@ -732,6 +1008,7 @@ class LANraragiServiceTest: XCTestCase {
 
         stub(condition: isHost("localhost")
                 && isPath("/api/database/stats")
+                && hasExactQuery(["hide_excluded_namespaces": "true"])
                 && isMethodGET()
                 && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(
@@ -746,6 +1023,36 @@ class LANraragiServiceTest: XCTestCase {
         XCTAssertEqual(actual[0].namespace, "")
         XCTAssertEqual(actual[0].text, "artbook")
         XCTAssertEqual(actual[0].weight, "3")
+    }
+
+    func testDatabaseStatsOmitsHideExcludedNamespacesOnLegacyServer() async throws {
+        try await configureTestServer(version: TestServer.legacyVersion)
+
+        let body = Data("""
+        [
+          {
+            "namespace": "source",
+            "text": "https://example.com",
+            "weight": 1
+          }
+        ]
+        """.utf8)
+
+        stub(condition: isHost("localhost")
+                && isPath("/api/database/stats")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { request in
+            XCTAssertNil(request.url?.query)
+            return HTTPStubsResponse(
+                data: body,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+
+        let actual = try await service.databaseStats().value
+        XCTAssertEqual(actual.count, 1)
+        XCTAssertEqual(actual[0].namespace, "source")
     }
 
     func testCheckJobStatusAllowsStringId() async throws {
@@ -777,7 +1084,7 @@ class LANraragiServiceTest: XCTestCase {
         }
 
         let actual = try await service.checkJobStatus(id: 7).value
-        XCTAssertEqual(actual.id, "7")
+        XCTAssertEqual(actual.id, 7)
         XCTAssertEqual(actual.state, "finished")
         XCTAssertEqual(actual.task, "download_url")
         XCTAssertEqual(actual.result?.title, "Archive Title")
@@ -847,11 +1154,56 @@ class LANraragiServiceTest: XCTestCase {
         }
 
         let actual = try await service.checkJobStatus(id: 7).value
-        XCTAssertEqual(actual.id, "7")
+        XCTAssertEqual(actual.id, 7)
         XCTAssertEqual(actual.state, "finished")
         XCTAssertEqual(actual.task, "download_url")
         XCTAssertEqual(actual.result?.title, "Archive Title")
         XCTAssertEqual(actual.result?.message, "Done")
+    }
+
+    func testCheckJobStatusDecodesLargeIdAndFailureShapes() async throws {
+        try await configureVerifiedClient()
+        struct JobStatusCase {
+            let id: Int
+            let json: String
+            let isError: Bool
+            let message: String
+        }
+        let cases = [
+            JobStatusCase(
+                id: 1000, json: #"{"id":1000,"state":"failed","task":"download_url","result":"Worker died"}"#,
+                isError: true, message: "Worker died"
+            ),
+            JobStatusCase(
+                id: 1001, json: #"{"id":"1001","state":"failed","task":"download_url","result":null}"#,
+                isError: true, message: ""
+            ),
+            JobStatusCase(
+                id: 1002,
+                json: #"{"id":1002,"state":"failed","task":"download_url","result":{"error":"Plugin crashed"}}"#,
+                isError: true, message: "Plugin crashed"
+            ),
+            JobStatusCase(
+                id: 1003, json: #"{"id":1003,"state":"inactive","task":"download_url","result":null}"#,
+                isError: false, message: ""
+            )
+        ]
+
+        for entry in cases {
+            let urlPath = "/api/minion/\(entry.id)/detail"
+            stub(condition: isHost("localhost") && isPath(urlPath) && isMethodGET()) { _ in
+                HTTPStubsResponse(
+                    data: Data(entry.json.utf8), statusCode: 200, headers: ["Content-Type": "application/json"]
+                )
+            }
+            let job = try await service.checkJobStatus(id: entry.id)
+                .value.toDownloadJob(url: "https://example.com/\(entry.id)")
+            XCTAssertEqual(job.id, entry.id)
+            XCTAssertFalse(job.isActive)
+            XCTAssertFalse(job.isSuccess)
+            XCTAssertEqual(job.isError, entry.isError)
+            XCTAssertEqual(job.message, entry.message)
+        }
     }
 
     private func configureVerifiedClient() async throws {
@@ -867,5 +1219,28 @@ class LANraragiServiceTest: XCTestCase {
         _ = try await service.verifyClient(url: url, apiKey: apiKey)
     }
 
+}
+
+/// Matches only when the query has exactly these items, so a missing or extra parameter fails.
+private func hasExactQuery(_ expected: [String: String]) -> HTTPStubsTestBlock {
+    { request in
+        guard let url = request.url,
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
+            return expected.isEmpty
+        }
+        let actual = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
+        return items.count == expected.count && actual == expected
+    }
+}
+
+/// Matches only when the JSON body equals `expected`, ignoring key order.
+private func hasJSONBody(_ expected: [String: Any]) -> HTTPStubsTestBlock {
+    { request in
+        guard let body = request.ohhttpStubs_httpBody,
+              let actual = try? JSONSerialization.jsonObject(with: body) as? NSDictionary else {
+            return false
+        }
+        return actual.isEqual(to: expected)
+    }
 }
 // swiftlint:enable type_body_length file_length
