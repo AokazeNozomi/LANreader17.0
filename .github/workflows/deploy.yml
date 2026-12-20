@@ -11,8 +11,9 @@ on:
         required: false
 
 env:
-  DEVELOPER_DIR: /Applications/Xcode_26.4.app
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app
   SCHEME_NAME: "LANreader"
+  TEST_DESTINATION: "platform=iOS Simulator,OS=27.2,name=iPad Pro 11-inch (M5)"
   ALTSTORE_JSON_PATH: "./AltStore.json"
   UPSTREAM_REPO_URL: "https://github.com/Doraemoe/LANreader.git"
   BUILDS_PATH: "/tmp/action-builds"
@@ -20,31 +21,25 @@ env:
   THIN_PAYLOAD_SCRIPT_PATH: "./actions-tool/thin-payload.sh"
   ARCHIVE_PATH: "/tmp/action-builds/LANreader.xcarchive"
   IPA_OUTPUT_PATH: "/tmp/action-builds/LANreader.ipa"
+
 permissions: write-all
+
 jobs:
   Deploy:
-    runs-on: macos-26
+    runs-on: xcode-27
     if: |
       github.event_name == 'workflow_dispatch' || (
         github.event.pull_request.merged == true &&
         !startsWith(github.event.pull_request.head.ref, 'deploy/')
       )
     steps:
-      - name: Checkout code from ref
+      - name: Checkout master
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          ref: ${{ github.ref }}
+          ref: master
           persist-credentials: false
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.4"
-      - uses: actions/cache@v4
-        with:
-          path: vendor/bundle
-          key: ${{ runner.os }}-gems-${{ hashFiles('**/Gemfile.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-gems-
+
       - name: Get upstream tag
         id: latest
         run: |
@@ -54,40 +49,35 @@ jobs:
             latest_tag=$(git ls-remote --tags --sort="v:refname" "${{ env.UPSTREAM_REPO_URL }}" | awk -F/ '!/\^\{\}$/ {print $3}' | tail -n 1)
             echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
           fi
-      - name: extract version and build number
+
+      - name: Extract version and build number
         id: version
         run: |
-          IFS=- read version build <<< "${{ steps.latest.outputs.tag }}"
+          IFS=- read -r version build <<< "${{ steps.latest.outputs.tag }}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
+
       - name: Modify git config
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "272103650+github-actions[bot]@users.noreply.github.com"
-      - name: Install iOS 26 Platform
-        uses: nick-fields/retry@v3
-        with:
-          retry_on: error
-          max_attempts: 10
-          timeout_minutes: 999
-          command: |
-            sudo xcodebuild -runFirstLaunch
-            xcodebuild -downloadPlatform iOS
-      - name: Show Xcode version
-        run: xcodebuild -version
+
+      - name: Select Xcode version
+        run: |
+          sudo xcode-select -switch "${{ env.DEVELOPER_DIR }}"
+          xcodebuild -version
+
       - name: Run tests
         run: xcodebuild clean test
           -skipMacroValidation
+          -project LANreader.xcodeproj
           -scheme ${{ env.SCHEME_NAME }}
-          -destination 'platform=iOS Simulator,name=iPhone Air'
-      - name: Bump version
-        id: bump-version
-        uses: yanamura/ios-bump-version@v1
-        with:
-          version: ${{ steps.version.outputs.version }}
+          -destination "${{ env.TEST_DESTINATION }}"
+
       - name: Xcode archive
         run: xcodebuild archive
           -skipMacroValidation
+          -project LANreader.xcodeproj
           -scheme ${{ env.SCHEME_NAME }}
           -destination 'generic/platform=iOS'
           -archivePath ${{ env.ARCHIVE_PATH }}
@@ -97,6 +87,7 @@ jobs:
           CODE_SIGNING_REQUIRED=NO
           GCC_OPTIMIZATION_LEVEL=s
           SWIFT_OPTIMIZATION_LEVEL=-O
+
       - name: Export .ipa file
         run: |
           mkdir -p ${{ env.PAYLOAD_PATH }}
@@ -105,18 +96,19 @@ jobs:
           pushd ${{ env.BUILDS_PATH }}
           zip -r ${{ env.IPA_OUTPUT_PATH }} ./Payload
           popd
+
       - name: Retrieve data
         id: retrieve-data
         run: |
-          echo "size=$(stat -f%z $IPA_OUTPUT_PATH)" >> $GITHUB_OUTPUT
-          echo "version_date=$(date -u +"%Y-%m-%dT%T")" >> $GITHUB_OUTPUT
+          echo "size=$(stat -f%z $IPA_OUTPUT_PATH)" >> "$GITHUB_OUTPUT"
+          echo "version_date=$(date -u +"%Y-%m-%dT%T")" >> "$GITHUB_OUTPUT"
+
       - name: Validate data
         run: |
-          # [[ ! -z "${{ github.event.pull_request.body }}" ]] || exit 1
-          # [[ ! -z "${{ github.event.pull_request.title }}" ]] || exit 1
-          [[ ! -z "${{ steps.retrieve-data.outputs.size }}" ]] || exit 1
-          [[ ! -z "${{ steps.bump-version.outputs.version }}" ]] || exit 1
-          [[ ! -z "${{ steps.retrieve-data.outputs.version_date }}" ]] || exit 1
+          [[ -n "${{ steps.retrieve-data.outputs.size }}" ]] || exit 1
+          [[ -n "${{ steps.version.outputs.version }}" ]] || exit 1
+          [[ -n "${{ steps.retrieve-data.outputs.version_date }}" ]] || exit 1
+
       - name: Release to GitHub
         uses: softprops/action-gh-release@v2
         with:
@@ -124,31 +116,48 @@ jobs:
           files: ${{ env.IPA_OUTPUT_PATH }}
           token: ${{ secrets.GITHUB_TOKEN }}
           body: "https://github.com/Doraemoe/LANreader/releases/tag/${{ steps.latest.outputs.tag }}"
-          name: "v${{ steps.bump-version.outputs.version }}"
-          tag_name: "v${{ steps.bump-version.outputs.version }}"
+          name: "v${{ steps.version.outputs.version }}"
+          tag_name: "v${{ steps.version.outputs.version }}"
+
       - name: Update AltStore.json
         env:
           UPSTREAM_RELEASE_URL: "https://github.com/Doraemoe/LANreader/releases/tag/${{ steps.latest.outputs.tag }}"
+          DOWNLOAD_URL: "https://github.com/AokazeNozomi/LANreader17.0/releases/download/v${{ steps.version.outputs.version }}/LANreader.ipa"
+          RELEASE_VERSION: "${{ steps.version.outputs.version }}"
+          RELEASE_DATE: "${{ steps.retrieve-data.outputs.version_date }}"
+          RELEASE_SIZE: "${{ steps.retrieve-data.outputs.size }}"
         run: |
-          echo "`jq '.apps[0].versions[0].size=${{ steps.retrieve-data.outputs.size }}' $ALTSTORE_JSON_PATH`" > $ALTSTORE_JSON_PATH
-          jq --arg desc "$UPSTREAM_RELEASE_URL" '.apps[0].versions[0].localizedDescription = $desc' $ALTSTORE_JSON_PATH > /tmp/altstore_tmp.json && mv /tmp/altstore_tmp.json $ALTSTORE_JSON_PATH
-          echo "`jq '.apps[0].versions[0].date="${{ steps.retrieve-data.outputs.version_date }}"' $ALTSTORE_JSON_PATH`" > $ALTSTORE_JSON_PATH
-          echo "`jq '.apps[0].versions[0].version="${{ steps.bump-version.outputs.version }}"' $ALTSTORE_JSON_PATH`" > $ALTSTORE_JSON_PATH
-          echo "`jq '.apps[0].versions[0].minOSVersion="17.0"' $ALTSTORE_JSON_PATH`" > $ALTSTORE_JSON_PATH
-          echo "`jq '.apps[0].versions[0].downloadURL="https://github.com/AokazeNozomi/LANreader17.0/releases/download/v${{ steps.bump-version.outputs.version }}/LANreader.ipa"' $ALTSTORE_JSON_PATH`" > $ALTSTORE_JSON_PATH
+          jq \
+            --argjson size "$RELEASE_SIZE" \
+            --arg desc "$UPSTREAM_RELEASE_URL" \
+            --arg date "$RELEASE_DATE" \
+            --arg ver "$RELEASE_VERSION" \
+            --arg url "$DOWNLOAD_URL" \
+            '.apps[0].versions[0].size = $size
+            | .apps[0].versions[0].localizedDescription = $desc
+            | .apps[0].versions[0].date = $date
+            | .apps[0].versions[0].version = $ver
+            | .apps[0].versions[0].minOSVersion = "17.0"
+            | .apps[0].versions[0].downloadURL = $url' \
+            "$ALTSTORE_JSON_PATH" > /tmp/altstore_tmp.json
+          mv /tmp/altstore_tmp.json "$ALTSTORE_JSON_PATH"
+          git checkout -- . ':!AltStore.json'
+
       - name: Create pull request for release metadata
         id: create-pr
         uses: peter-evans/create-pull-request@v6
         with:
           token: ${{ secrets.PAT }}
-          commit-message: "Bump version and update AltStore.json"
-          title: "Release v${{ steps.bump-version.outputs.version }}"
+          add-paths: AltStore.json
+          commit-message: "Update AltStore.json for v${{ steps.version.outputs.version }}"
+          title: "Release v${{ steps.version.outputs.version }}"
           body: |
             Post-release metadata update from deploy workflow.
             Upstream: https://github.com/Doraemoe/LANreader/releases/tag/${{ steps.latest.outputs.tag }}
-          branch: deploy/v${{ steps.bump-version.outputs.version }}
+          branch: deploy/v${{ steps.version.outputs.version }}
           base: master
           delete-branch: true
+
       - name: Enable auto-merge on pull request
         if: steps.create-pr.outputs.pull-request-number != ''
         run: |
@@ -156,12 +165,3 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PAT }}
         shell: bash
-
-#      - name: Post release notes
-#        run: |
-#         curl https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage \
-#         -d parse_mode=markdown -d chat_id=${{ secrets.TELEGRAM_CHANNEL_ID }} \
-#         -d text='*v${{ steps.bump-version.outputs.version }} Release Notes:*%0A${{ github.event.pull_request.body }}'
-#
-#         curl ${{ secrets.DISCORD_WEBHOOK }} \
-#         -F 'payload_json={"content": "**v${{ steps.bump-version.outputs.version }} Release Notes:**\n${{ steps.retrieve-data.outputs.notes }}"}'
