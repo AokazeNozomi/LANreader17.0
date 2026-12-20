@@ -20,7 +20,6 @@ env:
   PAYLOAD_PATH: "/tmp/action-builds/Payload"
   THIN_PAYLOAD_SCRIPT_PATH: "./actions-tool/thin-payload.sh"
   ARCHIVE_PATH: "/tmp/action-builds/LANreader.xcarchive"
-  IPA_OUTPUT_PATH: "/tmp/action-builds/LANreader.ipa"
 
 permissions: write-all
 
@@ -54,8 +53,14 @@ jobs:
         id: version
         run: |
           IFS=- read -r version build <<< "${{ steps.latest.outputs.tag }}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
+          ipa_name="LANreader17_0-v${version}.ipa"
+          ipa_path="${{ env.BUILDS_PATH }}/${ipa_name}"
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "ipa_name=$ipa_name"
+            echo "ipa_path=$ipa_path"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Modify git config
         run: |
@@ -94,13 +99,13 @@ jobs:
           mv ${{ env.ARCHIVE_PATH }}/Products/Applications/${{ env.SCHEME_NAME }}.app ${{ env.PAYLOAD_PATH }}/${{ env.SCHEME_NAME }}.app
           sh ${{ env.THIN_PAYLOAD_SCRIPT_PATH }} ${{ env.PAYLOAD_PATH }}/${{ env.SCHEME_NAME }}.app
           pushd ${{ env.BUILDS_PATH }}
-          zip -r ${{ env.IPA_OUTPUT_PATH }} ./Payload
+          zip -r "${{ steps.version.outputs.ipa_path }}" ./Payload
           popd
 
       - name: Retrieve data
         id: retrieve-data
         run: |
-          echo "size=$(stat -f%z $IPA_OUTPUT_PATH)" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -f%z "${{ steps.version.outputs.ipa_path }}")" >> "$GITHUB_OUTPUT"
           echo "version_date=$(date -u +"%Y-%m-%dT%T")" >> "$GITHUB_OUTPUT"
 
       - name: Validate data
@@ -113,7 +118,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true
-          files: ${{ env.IPA_OUTPUT_PATH }}
+          files: ${{ steps.version.outputs.ipa_path }}
           token: ${{ secrets.GITHUB_TOKEN }}
           body: "https://github.com/Doraemoe/LANreader/releases/tag/${{ steps.latest.outputs.tag }}"
           name: "v${{ steps.version.outputs.version }}"
@@ -122,7 +127,7 @@ jobs:
       - name: Update AltStore.json
         env:
           UPSTREAM_RELEASE_URL: "https://github.com/Doraemoe/LANreader/releases/tag/${{ steps.latest.outputs.tag }}"
-          DOWNLOAD_URL: "https://github.com/AokazeNozomi/LANreader17.0/releases/download/v${{ steps.version.outputs.version }}/LANreader.ipa"
+          DOWNLOAD_URL: "https://github.com/AokazeNozomi/LANreader17.0/releases/download/v${{ steps.version.outputs.version }}/${{ steps.version.outputs.ipa_name }}"
           RELEASE_VERSION: "${{ steps.version.outputs.version }}"
           RELEASE_DATE: "${{ steps.retrieve-data.outputs.version_date }}"
           RELEASE_SIZE: "${{ steps.retrieve-data.outputs.size }}"
