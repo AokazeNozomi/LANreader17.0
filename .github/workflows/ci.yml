@@ -33,35 +33,81 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve comparison base
+        id: changes
+        shell: bash
+        run: |
+          base_ref=""
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base_ref="${{ github.event.pull_request.base.sha }}"
+          elif [[ "${{ github.event_name }}" == "push" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+            base_ref="${{ github.event.before }}"
+          elif git rev-parse --verify --quiet HEAD^ >/dev/null; then
+            base_ref="HEAD^"
+          fi
+
+          if [[ -n "$base_ref" ]]; then
+            echo "LANREADER_BASE_REF=$base_ref" >> "$GITHUB_ENV"
+          fi
+
+          needs_ios_tests="true"
+          if [[ "${{ github.event_name }}" != "workflow_dispatch" && -n "$base_ref" ]]; then
+            merge_base="$(git merge-base "$base_ref" HEAD)"
+            changed_files="$(git diff --name-only "$merge_base"...HEAD)"
+            if [[ -n "$changed_files" ]]; then
+              needs_ios_tests="false"
+              while IFS= read -r file; do
+                case "$file" in
+                  AltStore.json|.github/dependabot.yml|.github/workflows/deploy.yml|.github/workflows/sync.yml|*.md|docs/*|.agents/*|LICENSE*)
+                    ;;
+                  *)
+                    needs_ios_tests="true"
+                    break
+                    ;;
+                esac
+              done <<< "$changed_files"
+            fi
+          fi
+
+          echo "needs_ios_tests=$needs_ios_tests" >> "$GITHUB_OUTPUT"
+          echo "needs_ios_tests=$needs_ios_tests"
+
       - name: Select Xcode 27.2
+        if: steps.changes.outputs.needs_ios_tests == 'true'
         run: |
           sudo xcode-select -switch /Applications/Xcode_27.2.app
           xcodebuild -version
 
       - name: Install verification tools
+        if: steps.changes.outputs.needs_ios_tests == 'true'
         run: |
           command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
           swiftlint version
 
-      - name: Resolve comparison base
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "LANREADER_BASE_REF=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_ENV"
-          elif [[ "${{ github.event_name }}" == "push" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
-            echo "LANREADER_BASE_REF=${{ github.event.before }}" >> "$GITHUB_ENV"
-          elif git rev-parse --verify --quiet HEAD^ >/dev/null; then
-            echo "LANREADER_BASE_REF=HEAD^" >> "$GITHUB_ENV"
-          fi
+      - name: Cache SwiftPM packages
+        if: steps.changes.outputs.needs_ios_tests == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/lanreader-source-packages
+          key: spm-${{ runner.os }}-xcode27.2-${{ hashFiles('LANreader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-xcode27.2-
 
       - name: Verify repository
-        run: ./scripts/verify
+        run: |
+          if [[ "${{ steps.changes.outputs.needs_ios_tests }}" == "true" ]]; then
+            ./scripts/verify
+          else
+            echo "Only non-app/metadata files changed; running fast repository checks."
+            ./scripts/check-repo
+          fi
         env:
           LANREADER_RESULTS_DIR: ${{ runner.temp }}/lanreader-results
+          LANREADER_SOURCE_PACKAGES_DIR: ${{ runner.temp }}/lanreader-source-packages
 
       - name: Upload test result bundle
-        if: failure()
-        uses: actions/upload-artifact@v4
+        if: failure() && steps.changes.outputs.needs_ios_tests == 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: LANreader-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/lanreader-results/LANreader-tests.xcresult
