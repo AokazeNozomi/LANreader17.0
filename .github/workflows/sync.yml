@@ -124,7 +124,28 @@ jobs:
             exit 1
           fi
 
-          echo "Fork backport invariants verified."
+          ci_runner="$(awk '/^[[:space:]]*runs-on:[[:space:]]*/ {print $2; exit}' .github/workflows/ci.yml)"
+          deploy_runner="$(awk '/^[[:space:]]*runs-on:[[:space:]]*/ {print $2; exit}' .github/workflows/deploy.yml)"
+          if [[ -n "$ci_runner" && "$ci_runner" != "$deploy_runner" ]]; then
+            echo "::error::deploy.yml runs-on ($deploy_runner) drifted from ci.yml ($ci_runner)."
+            exit 1
+          fi
+
+          ci_xcode="$(grep -oE '/Applications/Xcode[^[:space:]]*\.app' .github/workflows/ci.yml | head -n 1 || true)"
+          deploy_xcode="$(grep -oE '/Applications/Xcode[^[:space:]]*\.app' .github/workflows/deploy.yml | head -n 1 || true)"
+          if [[ -n "$ci_xcode" && "$ci_xcode" != "$deploy_xcode" ]]; then
+            echo "::error::deploy.yml Xcode path ($deploy_xcode) drifted from ci.yml ($ci_xcode)."
+            exit 1
+          fi
+
+          ci_dest="$(grep -oE "platform=iOS Simulator[^'\"]+" .github/workflows/ci.yml | head -n 1 || true)"
+          deploy_dest="$(grep -oE "platform=iOS Simulator[^'\"]+" .github/workflows/deploy.yml | head -n 1 || true)"
+          if [[ -n "$ci_dest" && "$ci_dest" != "$deploy_dest" ]]; then
+            echo "::error::deploy.yml simulator destination ($deploy_dest) drifted from ci.yml ($ci_dest)."
+            exit 1
+          fi
+
+          echo "Fork backport and workflow sync invariants verified."
 
       - name: Push sync_upstream branch
         if: steps.merge_upstream.outputs.has_changes == 'true'
