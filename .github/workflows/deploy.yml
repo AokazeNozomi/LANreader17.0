@@ -20,7 +20,9 @@ env:
   THIN_PAYLOAD_SCRIPT_PATH: "./actions-tool/thin-payload.sh"
   ARCHIVE_PATH: "/tmp/action-builds/LANreader.xcarchive"
 
-permissions: write-all
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
   Deploy:
@@ -29,7 +31,8 @@ jobs:
       github.event_name == 'workflow_dispatch' || (
         github.event.pull_request.merged == true &&
         !startsWith(github.event.pull_request.head.ref, 'deploy/') &&
-        !startsWith(github.event.pull_request.head.ref, 'dependabot/')
+        !startsWith(github.event.pull_request.head.ref, 'dependabot/') &&
+        !startsWith(github.event.pull_request.head.ref, 'chore/')
       )
     steps:
       - name: Checkout master
@@ -72,8 +75,8 @@ jobs:
           sudo xcode-select -switch "${{ env.DEVELOPER_DIR }}"
           xcodebuild -version
 
-      - name: Cache SwiftPM packages
-        uses: actions/cache@v6
+      - name: Restore SwiftPM packages cache
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/lanreader-source-packages
           key: spm-${{ runner.os }}-xcode27.2-${{ hashFiles('LANreader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
