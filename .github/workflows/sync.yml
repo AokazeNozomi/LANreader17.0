@@ -3,7 +3,7 @@ run-name: "Sync from latest upstream tag at ${{ github.event.inputs.upstream_rep
 
 on:
   schedule:
-    - cron: "0 0 * * *" # This runs the action every day at midnight (UTC)
+    - cron: "0 0 * * *" # Runs every day at midnight (UTC)
   workflow_dispatch:
     inputs:
       upstream_repo:
@@ -15,7 +15,6 @@ on:
         required: false
 
 env:
-  pull_request_state: ""
   upstream_repo: ${{ github.event.inputs.upstream_repo || 'https://github.com/Doraemoe/LANreader.git' }}
 
 jobs:
@@ -25,123 +24,134 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: master
           token: ${{ secrets.PAT }}
 
       - name: Set up Git committer identity
+        shell: bash
         run: |
-          git config --global user.name "Sync Upstream Action"
-          git config --global user.email "272103650+sync-upstream-action@users.noreply.github.com"
-          git config --global push.autoSetupRemote true
-          git checkout master
-          git pull
+          git config user.name "Sync Upstream Action"
+          git config user.email "272103650+sync-upstream-action@users.noreply.github.com"
+          git config push.autoSetupRemote true
+
       - name: Validate upstream repo
+        shell: bash
         run: |
           if ! git ls-remote --heads --tags "${{ env.upstream_repo }}" > /dev/null; then
-            echo "Invalid upstream repo: ${{ env.upstream_repo }}"
+            echo "::error::Invalid upstream repo: ${{ env.upstream_repo }}"
             exit 1
           fi
-        shell: bash
 
-      - name: Check if sync_upstream branch exists
-        id: check_branch
+      - name: Resolve target upstream tag
+        id: resolve_tag
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          output=$(git ls-remote --heads origin refs/heads/sync_upstream | wc -l)
-          if [ "$output" = "1" ]; then
-            echo "sync_upstream branch exists"
+          git remote add upstream "${{ env.upstream_repo }}"
+          git fetch upstream --no-tags "refs/tags/*:refs/tags/upstream/*"
+
+          if [[ -n "$INPUT_RELEASE_TAG" ]]; then
+            target_tag="upstream/$INPUT_RELEASE_TAG"
+            if ! git rev-parse --verify --quiet "refs/tags/$target_tag^{commit}" >/dev/null; then
+              echo "::error::Upstream tag '$INPUT_RELEASE_TAG' not found in ${{ env.upstream_repo }}."
+              exit 1
+            fi
           else
-            echo "sync_upstream branch does not exist"
-            git branch sync_upstream
-            git push origin sync_upstream
+            target_tag="$(git for-each-ref --sort=-creatordate --format='%(refname:short)' refs/tags/upstream | head -n 1)"
+            if [[ -z "$target_tag" ]]; then
+              echo "::error::No tags found in ${{ env.upstream_repo }}."
+              exit 1
+            fi
           fi
-          git pull
-        continue-on-error: true
-        shell: bash
 
-      - name: Merge tags/latest into sync_upstream
+          echo "target_tag=$target_tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved target tag: $target_tag"
+
+      - name: Merge upstream tag into sync_upstream
+        id: merge_upstream
+        shell: bash
+        env:
+          TARGET_TAG: ${{ steps.resolve_tag.outputs.target_tag }}
         run: |
-          git remote add -f upstream "${{ env.upstream_repo }}"
-          git remote -v
-          git branch --all
-          git config --list
-          git checkout sync_upstream
-          git config pull.rebase false
-          git pull origin sync_upstream
-          git fetch upstream "refs/tags/*:refs/tags/upstream/*"
-          if [[ -n "${{ inputs.release_tag }}" ]]; then
-            target_tag="upstream/${{ inputs.release_tag }}"
+          if git ls-remote --exit-code --heads origin sync_upstream >/dev/null 2>&1; then
+            echo "Existing sync_upstream branch found; checking out origin/sync_upstream."
+            git fetch origin sync_upstream:refs/remotes/origin/sync_upstream
+            git checkout -B sync_upstream origin/sync_upstream
           else
-            target_tag=$(git for-each-ref --sort=-creatordate --format='%(refname:short)' refs/tags/upstream | head -n 1)
+            if git merge-base --is-ancestor "refs/tags/$TARGET_TAG^{commit}" origin/master; then
+              echo "master already contains $TARGET_TAG; nothing to sync."
+              echo "has_changes=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Creating new sync_upstream branch from origin/master."
+            git checkout -B sync_upstream origin/master
           fi
-          echo "Merging tag: $target_tag"
-          git merge --allow-unrelated-histories -X theirs "$target_tag"
-        shell: bash
-      - name: Push changes
-        uses: ad-m/github-push-action@master
-        with:
-          github_token: ${{ secrets.PAT }}
-          branch: sync_upstream
 
-      # - name: Check for changes between branches
-      #   id: check_changes
-      #   run: |
-      #     changes=$(git diff main sync_upstream)
-      #     if [ -z "$changes" ]; then
-      #       echo "No new changes found. Exiting..."
-      #       exit 1
-      #     fi
-      #   shell: bash
-
-      - name: Push changes to the new branch
-        run: |
-          git push
-      - name: Check existing pull requests
-        id: check_pr
-        run: |
-          pr=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/pulls?head=${{ github.repository_owner  }}:sync_upstream" | jq -r '.[0].state')
-          echo "pull_request_state=$pr" >> $GITHUB_ENV
-          echo "pull_request_state=$pr"
-        shell: bash
-
-      - name: Checkout master
-        run: |
-          git checkout master
-      - name: Reset sync_upstream branch
-        run: |
-          git fetch origin sync_upstream:sync_upstream --depth=1
-          git reset --hard sync_upstream
-      - name: Create pull request if not exists or closed
-        if: env.pull_request_state == 'null'
-        uses: peter-evans/create-pull-request@v5
-        with:
-          token: ${{ secrets.PAT }}
-          commit-message: "Merge changes from upstream"
-          title: "Sync Upstream"
-          body: "This pull request was automatically generated by a daily GitHub Action to merge changes from upstream."
-          branch: sync_upstream
-          base: master
-
-      - name: Check existing pull requests again
-        id: check_pr_2
-        run: |
-          pr=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/pulls?head=${{ github.repository_owner  }}:sync_upstream" | jq -r '.[0].state')
-          echo "pull_request_state=$pr" >> $GITHUB_ENV
-          echo "pull_request_state=$pr"
-        shell: bash
-
-      - name: Enable auto-merge on pull request
-        if: env.pull_request_state != 'null'
-        run: |
-          pr_number=$(curl -s -H "Authorization: Bearer ${{ secrets.PAT }}" "https://api.github.com/repos/${{ github.repository }}/pulls?head=${{ github.repository_owner }}:sync_upstream" | jq -r '.[0].number')
-          if [ "$pr_number" != "null" ] && [ -n "$pr_number" ]; then
-            gh pr merge "$pr_number" --auto --merge --repo "${{ github.repository }}"
+          if git merge-base --is-ancestor "refs/tags/$TARGET_TAG^{commit}" HEAD; then
+            echo "sync_upstream already contains $TARGET_TAG."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          echo "Merging $TARGET_TAG into sync_upstream (strict — fails on conflict)..."
+          if ! git merge --no-edit "refs/tags/$TARGET_TAG"; then
+            conflicts="$(git diff --name-only --diff-filter=U | paste -sd ', ' -)"
+            echo "::error::Merge conflict while syncing $TARGET_TAG into sync_upstream. Conflicting files: ${conflicts:-unknown}"
+            git status --short
+            git merge --abort || true
+            exit 1
+          fi
+
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify fork backport invariants
+        if: steps.merge_upstream.outputs.has_changes == 'true'
+        shell: bash
+        run: |
+          bad_targets="$(grep -n 'IPHONEOS_DEPLOYMENT_TARGET = ' LANreader.xcodeproj/project.pbxproj | grep -v 'IPHONEOS_DEPLOYMENT_TARGET = 17.0;' || true)"
+          if [[ -n "$bad_targets" ]]; then
+            echo "::error::Fork iOS 17.0 deployment target was modified or bypassed by upstream sync:"
+            printf '%s\n' "$bad_targets"
+            exit 1
+          fi
+
+          if ! grep -q '^# LANreader 17\.0$' README.md; then
+            echo "::error::Fork README.md header (# LANreader 17.0) is missing after upstream sync."
+            exit 1
+          fi
+
+          echo "Fork backport invariants verified."
+
+      - name: Push sync_upstream branch
+        if: steps.merge_upstream.outputs.has_changes == 'true'
+        shell: bash
+        run: |
+          git push -u origin sync_upstream
+
+      - name: Ensure pull request and auto-merge
+        if: steps.merge_upstream.outputs.has_changes == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.PAT }}
-        shell: bash
+          TARGET_TAG: ${{ steps.resolve_tag.outputs.target_tag }}
+        run: |
+          pr_number="$(gh pr list --repo "${{ github.repository }}" --head sync_upstream --base master --state open --json number --jq '.[0].number // empty')"
 
-      - name: Delete branch if pull request is not created
-        if: env.pull_request_state == 'null'
-        run: git push origin --delete sync_upstream
+          if [[ -z "$pr_number" ]]; then
+            pr_url="$(gh pr create \
+              --repo "${{ github.repository }}" \
+              --base master \
+              --head sync_upstream \
+              --title "Sync Upstream" \
+              --body "Automatically generated by the Sync Upstream workflow to merge \`${TARGET_TAG#upstream/}\` from upstream without overwriting fork backport changes.")"
+            pr_number="$(gh pr view "$pr_url" --repo "${{ github.repository }}" --json number --jq '.number')"
+            echo "Created PR #$pr_number ($pr_url)"
+          else
+            echo "Updated existing PR #$pr_number"
+          fi
+
+          gh pr merge "$pr_number" --auto --merge --repo "${{ github.repository }}"
