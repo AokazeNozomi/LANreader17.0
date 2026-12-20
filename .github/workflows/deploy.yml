@@ -13,7 +13,6 @@ on:
 env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app
   SCHEME_NAME: "LANreader"
-  TEST_DESTINATION: "platform=iOS Simulator,OS=27.2,name=iPad Pro 11-inch (M5)"
   ALTSTORE_JSON_PATH: "./AltStore.json"
   UPSTREAM_REPO_URL: "https://github.com/Doraemoe/LANreader.git"
   BUILDS_PATH: "/tmp/action-builds"
@@ -29,7 +28,8 @@ jobs:
     if: |
       github.event_name == 'workflow_dispatch' || (
         github.event.pull_request.merged == true &&
-        !startsWith(github.event.pull_request.head.ref, 'deploy/')
+        !startsWith(github.event.pull_request.head.ref, 'deploy/') &&
+        !startsWith(github.event.pull_request.head.ref, 'dependabot/')
       )
     steps:
       - name: Checkout master
@@ -72,12 +72,13 @@ jobs:
           sudo xcode-select -switch "${{ env.DEVELOPER_DIR }}"
           xcodebuild -version
 
-      - name: Run tests
-        run: xcodebuild clean test
-          -skipMacroValidation
-          -project LANreader.xcodeproj
-          -scheme ${{ env.SCHEME_NAME }}
-          -destination "${{ env.TEST_DESTINATION }}"
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/lanreader-source-packages
+          key: spm-${{ runner.os }}-xcode27.2-${{ hashFiles('LANreader.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-xcode27.2-
 
       - name: Xcode archive
         run: xcodebuild archive
@@ -85,6 +86,7 @@ jobs:
           -project LANreader.xcodeproj
           -scheme ${{ env.SCHEME_NAME }}
           -destination 'generic/platform=iOS'
+          -clonedSourcePackagesDirPath "${{ runner.temp }}/lanreader-source-packages"
           -archivePath ${{ env.ARCHIVE_PATH }}
           CODE_SIGN_IDENTITY=
           CODE_SIGN_ENTITLEMENTS=
@@ -115,7 +117,7 @@ jobs:
           [[ -n "${{ steps.retrieve-data.outputs.version_date }}" ]] || exit 1
 
       - name: Release to GitHub
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: ${{ steps.version.outputs.ipa_path }}
@@ -150,7 +152,7 @@ jobs:
 
       - name: Create pull request for release metadata
         id: create-pr
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.PAT }}
           add-paths: AltStore.json

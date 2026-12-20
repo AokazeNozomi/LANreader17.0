@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      # Only used in upstream-managed workflows (ci.yml, manual-ipa-release.yml);
+      # let upstream bump it to avoid merge conflicts.
+      - dependency-name: "actions/upload-artifact"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

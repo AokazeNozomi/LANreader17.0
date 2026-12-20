@@ -138,13 +138,6 @@ jobs:
             exit 1
           fi
 
-          ci_dest="$(grep -oE "platform=iOS Simulator[^'\"]+" .github/workflows/ci.yml | head -n 1 || true)"
-          deploy_dest="$(grep -oE "platform=iOS Simulator[^'\"]+" .github/workflows/deploy.yml | head -n 1 || true)"
-          if [[ -n "$ci_dest" && "$ci_dest" != "$deploy_dest" ]]; then
-            echo "::error::deploy.yml simulator destination ($deploy_dest) drifted from ci.yml ($ci_dest)."
-            exit 1
-          fi
-
           echo "Fork backport and workflow sync invariants verified."
 
       - name: Push sync_upstream branch
