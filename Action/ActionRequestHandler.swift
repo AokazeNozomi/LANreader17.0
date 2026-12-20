@@ -29,15 +29,6 @@ final class ActionRequestHandler: NSObject, NSExtensionRequestHandling {
   }
 }
 
-extension URL {
-
-  var lanReaderAppDeepLink: URL {
-    var components = URLComponents(url: self, resolvingAgainstBaseURL: false)!
-    components.scheme = "lanreader"
-    return components.url!
-  }
-}
-
 extension ActionRequestHandler {
   private static func inputProvider(from context: NSExtensionContext) throws -> NSItemProvider {
     for case let item as NSExtensionItem in context.inputItems {

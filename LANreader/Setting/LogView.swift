@@ -32,29 +32,30 @@ struct LogView: View {
     var body: some View {
         SelectableLogTextView(attributedLog: LogTextRenderer.attributedLog(from: store.log))
             .ignoresSafeArea(.keyboard, edges: .bottom)
-        .background(Color(.systemGroupedBackground))
-        .onAppear(perform: {
-            do {
-                let logFileURL = try FileManager.default
-                    .url(
-                        for: .applicationSupportDirectory,
-                        in: .userDomainMask,
-                        appropriateFor: nil,
-                        create: true
-                    )
-                    .appendingPathComponent("app.log")
-                let log = try String(contentsOf: logFileURL, encoding: .utf8)
-                store.send(.setLog(log))
-            } catch {
-                store.send(.setLog("error reading log"))
+            .background(Color(.systemGroupedBackground))
+            .task {
+                do {
+                    let log = try await Task.detached(priority: .userInitiated) {
+                        try LogStorage.readCombinedLog()
+                    }.value
+                    store.send(.setLog(log))
+                } catch {
+                    store.send(.setLog("error reading log"))
+                }
             }
-        })
-        .toolbar(.hidden, for: .tabBar)
     }
 }
 
 private struct SelectableLogTextView: UIViewRepresentable {
     let attributedLog: NSAttributedString
+
+    final class Coordinator {
+        var didScrollToBottom = false
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIView(context: Context) -> UITextView {
         let textView = UITextView()
@@ -71,6 +72,13 @@ private struct SelectableLogTextView: UIViewRepresentable {
 
     func updateUIView(_ textView: UITextView, context: Context) {
         textView.attributedText = attributedLog
+        if !context.coordinator.didScrollToBottom, attributedLog.length > 0 {
+            context.coordinator.didScrollToBottom = true
+            let bottom = NSRange(location: max(attributedLog.length - 1, 0), length: 1)
+            DispatchQueue.main.async {
+                textView.scrollRangeToVisible(bottom)
+            }
+        }
     }
 }
 
@@ -92,8 +100,11 @@ enum LogTextRenderer {
 
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineSpacing = 3
+        let font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .monospacedSystemFont(ofSize: 12, weight: .regular)
+        )
         attributedLog.addAttributes(
-            [.paragraphStyle: paragraphStyle],
+            [.paragraphStyle: paragraphStyle, .font: font],
             range: NSRange(location: 0, length: attributedLog.length)
         )
 
@@ -171,51 +182,6 @@ enum LogTextRenderer {
     }
 
     private static func segment(_ text: String, color: UIColor) -> NSAttributedString {
-        NSAttributedString(
-            string: text,
-            attributes: [
-                .font: UIFontMetrics(forTextStyle: .caption1).scaledFont(
-                    for: .monospacedSystemFont(ofSize: 12, weight: .regular)
-                ),
-                .foregroundColor: color
-            ]
-        )
-    }
-}
-
-class UILogViewController: UIViewController {
-    private let store: StoreOf<LogFeature>
-    private var hostingController: UIHostingController<LogView>!
-
-    init(store: StoreOf<LogFeature>) {
-        self.store = store
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-
-        self.hostingController = UIHostingController(rootView: LogView(store: store))
-
-        add(hostingController)
-        NSLayoutConstraint.activate([
-            hostingController!.view.topAnchor.constraint(equalTo: view.topAnchor),
-            hostingController!.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            hostingController!.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            hostingController!.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        if #available(iOS 18.0, *) {
-            tabBarController?.setTabBarHidden(true, animated: false)
-        } else {
-            tabBarController?.tabBar.isHidden = true
-        }
+        NSAttributedString(string: text, attributes: [.foregroundColor: color])
     }
 }

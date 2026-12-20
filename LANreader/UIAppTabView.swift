@@ -22,7 +22,7 @@ public struct UIAppTabView: UIViewControllerRepresentable {
 
 }
 
-class UITabViewController: UITabBarController {
+class UITabViewController: UITabBarController, UITabBarControllerDelegate {
     private let store: StoreOf<AppFeature>
 
     init(store: StoreOf<AppFeature>) {
@@ -36,51 +36,62 @@ class UITabViewController: UITabBarController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        delegate = self
 
-        let libraryNav = UINavigationController()
-        let libraryNavHelper = NavigationHelper()
-        libraryNavHelper.navigationController = libraryNav
-        let libraryView = UILibraryListViewController(
-            store: store.scope(\.library, action: \.library),
-            navigationHelper: libraryNavHelper
+        let libraryNav = makeLibraryNavigationController(
+            store: store.scope(\.library, action: \.library)
         )
-        libraryNav.viewControllers = [libraryView]
         libraryNav.tabBarItem = UITabBarItem(
             title: String(localized: "library"),
             image: UIImage(systemName: "books.vertical"),
-            tag: 0
+            tag: TabName.library.tabIndex
         )
 
-        let categoryView = UICategoryListViewController(store: store.scope(\.category, action: \.category))
-        let categoryNav = UINavigationController(rootViewController: categoryView)
+        let categoryNav = makeCategoryNavigationController(
+            store: store.scope(\.category, action: \.category)
+        )
         categoryNav.tabBarItem = UITabBarItem(
             title: String(localized: "category"),
             image: UIImage(systemName: "folder"),
-            tag: 1
+            tag: TabName.category.tabIndex
         )
 
-        let searchView = UISearchViewV2Controller(store: store.scope(\.search, action: \.search))
-        let searchNav = UINavigationController(rootViewController: searchView)
+        let searchNav = makeSearchNavigationController(
+            store: store.scope(\.search, action: \.search)
+        )
         searchNav.tabBarItem = UITabBarItem(
             tabBarSystemItem: .search,
-            tag: 2
+            tag: TabName.search.tabIndex
         )
 
-        let settingsNav = UINavigationController()
-        let settingsNavHelper = NavigationHelper()
-        settingsNavHelper.navigationController = settingsNav
-        let settingsView = UISettingsViewController(
-            store: store.scope(\.settings, action: \.settings),
-            navigationHelper: settingsNavHelper
+        let settingsNav = makeSettingsNavigationController(
+            store: store.scope(\.settings, action: \.settings)
         )
-        settingsNav.viewControllers = [settingsView]
         settingsNav.tabBarItem = UITabBarItem(
             title: String(localized: "settings"),
             image: UIImage(systemName: "gearshape"),
-            tag: 3
+            tag: TabName.settings.tabIndex
         )
-        settingsView.navigationItem.title = String(localized: "settings")
 
         self.viewControllers = [libraryNav, categoryNav, searchNav, settingsNav]
+        observeSelectedTab()
+    }
+
+    private func observeSelectedTab() {
+        observe { [weak self] in
+            guard let self else { return }
+            let targetIndex = store.selectedTab.tabIndex
+            if selectedIndex != targetIndex {
+                selectedIndex = targetIndex
+            }
+        }
+    }
+
+    func tabBarController(
+        _ tabBarController: UITabBarController,
+        didSelect viewController: UIViewController
+    ) {
+        guard let tab = TabName(tabIndex: selectedIndex) else { return }
+        store.send(.selectTab(tab))
     }
 }

@@ -1,7 +1,6 @@
 import ComposableArchitecture
 import Logging
 import SwiftUI
-import NotificationBannerSwift
 
 @Reducer public struct CategoryFeature: Sendable {
     private let logger = Logger(label: "CategoryFeature")
@@ -11,41 +10,30 @@ import NotificationBannerSwift
         @SharedReader(.appStorage(SettingsKey.lanraragiUrl)) var lanraragiUrl = ""
         @Shared(.category) var categoryItems: IdentifiedArrayOf<CategoryItem> = []
 
+        var path = StackState<ArchiveFlowPath.State>()
         var showLoading = false
         var errorMessage = ""
     }
 
-    public enum Action: BindableAction {
-        case binding(BindingAction<State>)
-
+    public enum Action {
+        case path(StackActionOf<ArchiveFlowPath>)
         case loadCategory(Bool)
         case populateCategory([CategoryItem])
         case setErrorMessage(String)
+        case categoryTapped(CategoryItem)
     }
 
     @Dependency(\.lanraragiService) var service
 
     public var body: some ReducerOf<Self> {
-        BindingReducer()
-
         Reduce { state, action in
             switch action {
             case let .loadCategory(loading):
                 state.showLoading = loading
                 return .run { send in
                     let categories = try await service.retrieveCategories().value
-                    let items = categories
-                        .map { item in
-                            item.toCategoryItem()
-                        }
-                        .enumerated()
-                        .sorted { first, second in
-                            if first.element.pinned == second.element.pinned {
-                                return first.offset < second.offset
-                            }
-                            return first.element.pinned == "1"
-                        }
-                        .map { $0.element }
+                    let items = categories.map { $0.toCategoryItem() }
+                        .sorted { $0.pinned == "1" && $1.pinned != "1" }
                     await send(.populateCategory(items))
                 } catch: { error, send in
                     logger.error("failed to load category. \(error)")
@@ -59,17 +47,35 @@ import NotificationBannerSwift
                 return .none
             case let .setErrorMessage(message):
                 state.errorMessage = message
+                if !message.isEmpty {
+                    state.showLoading = false
+                }
                 return .none
-            case .binding:
+            case let .categoryTapped(item):
+                state.path.append(
+                    .categoryArchives(
+                        CategoryArchiveListFeature.State(
+                            id: item.id,
+                            name: item.name,
+                            archiveList: ArchiveListFeature.State(
+                                filter: SearchFilter(category: item.id, filter: nil),
+                                currentTab: .category
+                            )
+                        )
+                    )
+                )
+                return .none
+            case let .path(pathAction):
+                reduceArchiveFlowPath(path: &state.path, action: pathAction)
                 return .none
             }
         }
+        .forEach(\.path, action: \.path)
     }
 }
 
 struct CategoryListV2: View {
-    @Bindable var store: StoreOf<CategoryFeature>
-    let onTapCategory: (StoreOf<CategoryArchiveListFeature>) -> Void
+    let store: StoreOf<CategoryFeature>
     @State private var searchText = ""
 
     var body: some View {
@@ -92,12 +98,11 @@ struct CategoryListV2: View {
         }
         .onChange(of: store.errorMessage) {
             if !store.errorMessage.isEmpty {
-                let banner = NotificationBanner(
+                showNotificationBanner(
                     title: String(localized: "error"),
                     subtitle: store.errorMessage,
                     style: .danger
                 )
-                banner.show()
                 store.send(.setErrorMessage(""))
             }
         }
@@ -196,7 +201,7 @@ struct CategoryListV2: View {
 
     private func categoryButton(item: CategoryItem) -> some View {
         Button {
-            onTapCategory(makeCategoryStore(for: item))
+            store.send(.categoryTapped(item))
         } label: {
             CategoryRowView(item: item)
         }
@@ -204,21 +209,6 @@ struct CategoryListV2: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: categoryAccessibilityLabel(for: item)))
         .accessibilityHint(Text("details"))
-    }
-
-    private func makeCategoryStore(for item: CategoryItem) -> StoreOf<CategoryArchiveListFeature> {
-        Store(
-            initialState: CategoryArchiveListFeature.State(
-                id: item.id,
-                name: item.name,
-                archiveList: ArchiveListFeature.State(
-                    filter: SearchFilter(category: item.id, filter: nil),
-                    currentTab: .category
-                )
-            )
-        ) {
-            CategoryArchiveListFeature()
-        }
     }
 
     private func categoryAccessibilityLabel(for item: CategoryItem) -> String {

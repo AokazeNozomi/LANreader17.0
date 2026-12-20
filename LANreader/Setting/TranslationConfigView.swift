@@ -24,20 +24,11 @@ import SwiftUI
 
     public var body: some ReducerOf<Self> {
         BindingReducer()
-
-        Reduce { _, action in
-            switch action {
-            default:
-                return .none
-            }
-        }
     }
 }
 
 struct TranslationConfigView: View {
     @Bindable var store: StoreOf<TranslationConfigFeature>
-
-    var navigation: NavigationHelper?
 
     var body: some View {
         Form {
@@ -156,45 +147,6 @@ struct TranslationConfigView: View {
                     .padding()
                 }
             }
-        }
-        .toolbar(.hidden, for: .tabBar)
-    }
-}
-
-class UITranslationConfigController: UIViewController {
-    private let store: StoreOf<TranslationConfigFeature>
-    private let navigation: NavigationHelper
-    private var hostingController: UIHostingController<TranslationConfigView>!
-
-    init(store: StoreOf<TranslationConfigFeature>, navigation: NavigationHelper) {
-        self.store = store
-        self.navigation = navigation
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    @objc override func viewDidLoad() {
-        super.viewDidLoad()
-
-        hostingController = UIHostingController(rootView: TranslationConfigView(store: store, navigation: navigation))
-        add(hostingController)
-        NSLayoutConstraint.activate([
-            hostingController.view.topAnchor.constraint(equalTo: view.topAnchor),
-            hostingController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            hostingController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            hostingController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        if #available(iOS 18.0, *) {
-            tabBarController?.setTabBarHidden(true, animated: false)
-        } else {
-            tabBarController?.tabBar.isHidden = true
         }
     }
 }
