@@ -8,8 +8,16 @@ extension ArchiveListFeature {
         let ids = state.selected.sorted()
         let previous = state.cachingArchiveIds
         let effects = ids.map { cacheArchive(state: &state, id: $0) }
-        state.batchCachingArchiveIds.formUnion(state.cachingArchiveIds.subtracting(previous))
-        state.selected.formIntersection(state.batchCachingArchiveIds)
+        let newlyQueuedIds = state.cachingArchiveIds.subtracting(previous)
+        if !newlyQueuedIds.isEmpty {
+            if var progress = state.batchCacheProgress {
+                progress.pendingArchiveIds.formUnion(newlyQueuedIds)
+                state.batchCacheProgress = progress
+            } else {
+                state.batchCacheProgress = BatchCacheProgress(pendingArchiveIds: newlyQueuedIds)
+            }
+        }
+        state.selected.formIntersection(state.batchCacheProgress?.pendingArchiveIds ?? [])
         return .merge(effects)
     }
 
@@ -23,13 +31,13 @@ extension ArchiveListFeature {
         }
         state.cachingArchiveIds.insert(id)
         return .run(priority: .utility) { send in
-            let extraction = try await service.extractArchiveForReading(id: id)
+            let extraction = try await ArchiveExtraction.extractForReading(id: id, using: service)
             guard !extraction.pages.isEmpty else {
                 await send(.cacheArchiveFailed(id, String(localized: "error.page.empty")))
                 return
             }
 
-            try await service.saveAndCacheArchive(
+            try await cacheDownloadService.saveAndCacheArchive(
                 archive,
                 pages: extraction.pages,
                 toc: extraction.tankoubonDetails?.toc,
@@ -42,24 +50,46 @@ extension ArchiveListFeature {
         }
     }
 
-    func finishCaching(state: inout State, id: String, succeeded: Bool, error: String? = nil) {
-        guard state.batchCachingArchiveIds.remove(id) != nil else {
-            if succeeded { state.successMessage = String(localized: "archive.cache.added") }
-            if let error { state.errorMessage = error }
-            return
+    func finishCaching(
+        state: inout State,
+        id: String,
+        succeeded: Bool,
+        error: String? = nil
+    ) -> EffectOf<Self> {
+        guard var progress = state.batchCacheProgress,
+              progress.pendingArchiveIds.remove(id) != nil else {
+            if succeeded {
+                return .run { _ in
+                    await notificationBanner.showSuccess(String(localized: "archive.cache.added"))
+                }
+            }
+            if let error {
+                return .run { _ in
+                    await notificationBanner.showError(error)
+                }
+            }
+            return .none
         }
         if let error {
-            state.batchCacheErrors.insert(error)
+            progress.errors.insert(error)
         }
         if succeeded { state.selected.remove(id) }
-        state.batchCacheHadSuccess = state.batchCacheHadSuccess || succeeded
-        guard state.batchCachingArchiveIds.isEmpty else { return }
-        if !state.batchCacheErrors.isEmpty {
-            state.errorMessage = state.batchCacheErrors.sorted().joined(separator: "\n")
-        } else if state.batchCacheHadSuccess {
-            state.successMessage = String(localized: "archive.cache.added")
+        progress.hadSuccess = progress.hadSuccess || succeeded
+        guard progress.pendingArchiveIds.isEmpty else {
+            state.batchCacheProgress = progress
+            return .none
         }
-        state.batchCacheErrors.removeAll()
-        state.batchCacheHadSuccess = false
+        state.batchCacheProgress = nil
+        let errors = progress.errors.sorted().joined(separator: "\n")
+        if !errors.isEmpty {
+            return .run { _ in
+                await notificationBanner.showError(errors)
+            }
+        } else if progress.hadSuccess {
+            return .run { _ in
+                await notificationBanner.showSuccess(String(localized: "archive.cache.added"))
+            }
+        }
+        return .none
     }
 }

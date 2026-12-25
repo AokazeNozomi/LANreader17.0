@@ -3,6 +3,7 @@ import ComposableArchitecture
 import GRDB
 import OHHTTPStubs
 import OHHTTPStubsSwift
+import os
 @testable import LANreader
 
 final class ArchiveListBatchTests: LANreaderTestCase {
@@ -10,12 +11,20 @@ final class ArchiveListBatchTests: LANreaderTestCase {
     func testCreateTankoubonRejectsSelectedTankoubon() async {
         var state = makePaginatedArchiveListState()
         state.selected = ["archive-0", "TANK_123"]
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
-
-        await store.send(.createTankoubon("New Tank")) {
-            $0.errorMessage = String(localized: "archive.selected.tankoubon.nested.error")
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
         }
 
+        await store.send(.createTankoubon("New Tank"))
+        await store.finish()
+
+        XCTAssertEqual(
+            recorder.errorMessages,
+            [String(localized: "archive.selected.tankoubon.nested.error")]
+        )
         XCTAssertEqual(store.state.selected, ["archive-0", "TANK_123"])
         XCTAssertFalse(store.state.loading)
     }
@@ -34,7 +43,12 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         var state = makePaginatedArchiveListState()
         state.selectMode = .active
         state.selected = ["archive-0", "archive-1"]
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         store.timeout = .seconds(5)
         store.exhaustivity = .off(showSkippedAssertions: false)
 
@@ -44,11 +58,14 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         }
         await store.receive(\.createTankoubonSucceeded) {
             $0.batchActionInProgress = false
-            $0.successMessage = String(localized: "archive.selected.tankoubon.create.success")
         }
         await store.receive(\.reloadFromFirstPage)
         await store.receive(\.populateArchives)
         await store.finish()
+        XCTAssertEqual(
+            recorder.successMessages,
+            [String(localized: "archive.selected.tankoubon.create.success")]
+        )
     }
 
     /// The Tankoubon exists on the server once it's created, so a failure to fill it must say that
@@ -61,7 +78,12 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         var state = makePaginatedArchiveListState()
         state.selectMode = .active
         state.selected = ["archive-0", "archive-1"]
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         store.timeout = .seconds(5)
 
         await store.send(.createTankoubon("New Tank")) {
@@ -71,8 +93,12 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         await store.receive(.createTankoubonFailed(String(localized: "archive.selected.tankoubon.contents.error"))) {
             $0.loading = false
             $0.batchActionInProgress = false
-            $0.errorMessage = String(localized: "archive.selected.tankoubon.contents.error")
         }
+        await store.finish()
+        XCTAssertEqual(
+            recorder.errorMessages,
+            [String(localized: "archive.selected.tankoubon.contents.error")]
+        )
         XCTAssertEqual(store.state.selected, ["archive-0", "archive-1"])
     }
 
@@ -89,10 +115,13 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         state.archivesToDisplay = state.archives
         state.selectMode = .active
         state.selected = ["archive-0", "archive-2"]
-        let service = try await makeStubbedPageDownloadService(for: self, archiveIds: ["archive-0", "archive-2"])
+        let services = try await makeStubbedPageDownloadService(for: self, archiveIds: ["archive-0", "archive-2"])
+        let recorder = NotificationBannerRecorder()
         let store = TestStore(initialState: state) { ArchiveListFeature() } withDependencies: {
             $0.appDatabase = database
-            $0.lanraragiService = service
+            $0.lanraragiService = services.api
+            $0.cacheDownloadService = services.cache
+            $0.notificationBanner = recorder.client
         }
         store.timeout = .seconds(5)
         store.exhaustivity = .off
@@ -102,7 +131,7 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         await store.finish()
         XCTAssertEqual(Set(try database.readAllCached().map(\.id)), ["archive-0", "archive-2"])
         XCTAssertEqual(store.state.selectMode, .active)
-        XCTAssertEqual(store.state.successMessage, String(localized: "archive.cache.added"))
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.cache.added")])
     }
 
     @MainActor
@@ -193,7 +222,12 @@ final class ArchiveListBatchTests: LANreaderTestCase {
             )]
         }
         defer { state.$categoryItems.withLock { $0 = [] } }
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         store.timeout = .seconds(5)
 
         await store.send(.addArchivesToCategory("category")) {
@@ -205,12 +239,11 @@ final class ArchiveListBatchTests: LANreaderTestCase {
             $0.selected = ["archive-2"]
             $0.loading = false
             $0.batchActionInProgress = false
-            $0.errorMessage = String(localized: "archive.selected.category.add.error")
         }
         await store.finish()
         XCTAssertEqual(store.state.categoryItems[id: "category"]?.archives, ["archive-0", "archive-1"])
         XCTAssertEqual(store.state.selected, ["archive-2"])
-        XCTAssertEqual(store.state.errorMessage, String(localized: "archive.selected.category.add.error"))
+        XCTAssertEqual(recorder.errorMessages, [String(localized: "archive.selected.category.add.error")])
         XCTAssertFalse(store.state.loading)
         XCTAssertFalse(store.state.batchActionInProgress)
     }
@@ -237,7 +270,12 @@ final class ArchiveListBatchTests: LANreaderTestCase {
             )]
         }
         defer { state.$categoryItems.withLock { $0 = [] } }
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         store.timeout = .seconds(5)
 
         await store.send(.confirmRemoveFromCategory) {
@@ -251,9 +289,12 @@ final class ArchiveListBatchTests: LANreaderTestCase {
             $0.archivesToDisplay.remove(id: "archive-0")
             $0.loading = false
             $0.batchActionInProgress = false
-            $0.errorMessage = String(localized: "archive.selected.category.remove.error")
         }
         await store.finish()
+        XCTAssertEqual(
+            recorder.errorMessages,
+            [String(localized: "archive.selected.category.remove.error")]
+        )
         XCTAssertEqual(store.state.categoryItems[id: "category"]?.archives, ["archive-1", "archive-2"])
         XCTAssertNotNil(store.state.archives[id: "archive-2"])
     }
@@ -345,25 +386,32 @@ final class ArchiveListBatchTests: LANreaderTestCase {
         state.archivesToDisplay = state.archives
         state.selectMode = .active
         state.cachingArchiveIds = ["archive-0", "archive-1", "archive-2"]
-        state.batchCachingArchiveIds = state.cachingArchiveIds
+        state.batchCacheProgress = ArchiveListFeature.BatchCacheProgress(
+            pendingArchiveIds: state.cachingArchiveIds
+        )
         state.selected = .init(state.cachingArchiveIds)
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         for id in ["archive-0", "archive-1"] {
             await store.send(.cacheArchiveFailed(id, "Failed")) {
                 $0.cachingArchiveIds.remove(id)
-                $0.batchCachingArchiveIds.remove(id)
-                $0.batchCacheErrors = ["Failed"]
+                $0.batchCacheProgress?.pendingArchiveIds.remove(id)
+                $0.batchCacheProgress?.errors = ["Failed"]
             }
-            XCTAssertTrue(store.state.errorMessage.isEmpty)
+            XCTAssertTrue(recorder.errorMessages.isEmpty)
         }
         await store.send(.cacheArchiveFinished("archive-2")) {
             $0.cachingArchiveIds = []
-            $0.batchCachingArchiveIds = []
-            $0.batchCacheErrors = []
-            $0.errorMessage = "Failed"
+            $0.batchCacheProgress = nil
             $0.selected.remove("archive-2")
         }
-        XCTAssertTrue(store.state.successMessage.isEmpty)
+        await store.finish()
+        XCTAssertEqual(recorder.errorMessages, ["Failed"])
+        XCTAssertTrue(recorder.successMessages.isEmpty)
     }
     override func tearDownWithError() throws {
         HTTPStubs.removeAllStubs()
@@ -373,20 +421,105 @@ final class ArchiveListBatchTests: LANreaderTestCase {
     func testBatchDownloadReportsSuccessOnlyAfterLastArchive() async {
         var state = makePaginatedArchiveListState()
         state.cachingArchiveIds = ["a", "b"]
-        state.batchCachingArchiveIds = state.cachingArchiveIds
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        state.batchCacheProgress = ArchiveListFeature.BatchCacheProgress(
+            pendingArchiveIds: state.cachingArchiveIds
+        )
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         await store.send(.cacheArchiveFinished("a")) {
             $0.cachingArchiveIds = ["b"]
-            $0.batchCachingArchiveIds = ["b"]
-            $0.batchCacheHadSuccess = true
+            $0.batchCacheProgress = ArchiveListFeature.BatchCacheProgress(
+                pendingArchiveIds: ["b"],
+                hadSuccess: true
+            )
         }
-        XCTAssertTrue(store.state.successMessage.isEmpty)
+        XCTAssertTrue(recorder.successMessages.isEmpty)
         await store.send(.cacheArchiveFinished("b")) {
             $0.cachingArchiveIds = []
-            $0.batchCachingArchiveIds = []
-            $0.batchCacheHadSuccess = false
-            $0.successMessage = String(localized: "archive.cache.added")
+            $0.batchCacheProgress = nil
         }
+        await store.finish()
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.cache.added")])
+    }
+
+    @MainActor
+    func testBatchDownloadSkipsAlreadyCachedArchivesWithoutCreatingBatchProgress() async throws {
+        let database = try makeArchiveListTestDatabase()
+        for id in ["archive-0", "archive-1"] {
+            var cache = ArchiveCache(
+                id: id, title: id, tags: "", thumbnail: nil, cached: true,
+                totalPages: 1, toc: nil, lastUpdate: Date(timeIntervalSince1970: 1)
+            )
+            try database.saveCache(&cache)
+        }
+        var state = makePaginatedArchiveListState()
+        state.archives = expectedArchiveListGridStates(in: &state, count: 2)
+        state.archivesToDisplay = state.archives
+        state.selectMode = .active
+        state.selected = ["archive-0", "archive-1"]
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.appDatabase = database
+            $0.notificationBanner = recorder.client
+        }
+
+        await store.send(.cacheSelected) {
+            $0.selected = []
+        }
+        await store.finish()
+        XCTAssertNil(store.state.batchCacheProgress)
+        XCTAssertTrue(recorder.successMessages.isEmpty)
+        XCTAssertTrue(recorder.errorMessages.isEmpty)
+    }
+
+    @MainActor
+    func testCancellingInFlightSearchDoesNotEmitErrorBanner() async throws {
+        try await configureTestServer()
+        let attemptCount = OSAllocatedUnfairLock(initialState: 0)
+        let firstRequestStarted = expectation(description: "first search started")
+        stub(condition: isHost("localhost") && isPath("/api/search") && isMethodGET()) { @Sendable _ in
+            let attempt = attemptCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                firstRequestStarted.fulfill()
+                return HTTPStubsResponse(
+                    data: Data(#"{"data":[],"recordsFiltered":0,"recordsTotal":0}"#.utf8),
+                    statusCode: 200, headers: ["Content-Type": "application/json"]
+                ).requestTime(0, responseTime: 5.0)
+            }
+            return HTTPStubsResponse(
+                data: Data("""
+                {"data":[{"arcid":"archive-1","extension":"zip","isnew":"false","tags":"",
+                "title":"Archive 1","pagecount":10,"progress":0}],"recordsFiltered":1,"recordsTotal":1}
+                """.utf8),
+                statusCode: 200, headers: ["Content-Type": "application/json"]
+            )
+        }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: makePaginatedArchiveListState()) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
+        store.timeout = .seconds(5)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.load)
+        await fulfillment(of: [firstRequestStarted], timeout: 5)
+        await store.send(.reloadFromFirstPage)
+        await store.receive(\.populateArchives)
+        await store.finish()
+
+        XCTAssertEqual(store.state.archives.map(\.id), ["archive-1"])
+        XCTAssertTrue(recorder.errorMessages.isEmpty)
     }
 }
 

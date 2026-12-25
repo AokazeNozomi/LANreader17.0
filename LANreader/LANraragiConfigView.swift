@@ -1,5 +1,4 @@
 //  Created 23/8/20.
-import Alamofire
 import ComposableArchitecture
 import SwiftUI
 import Logging
@@ -19,7 +18,6 @@ import Logging
         var formKey = ""
 
         var isVerifying = false
-        var errorMessage = ""
 
         public init() {
             self.formUrl = self.url
@@ -31,7 +29,7 @@ import Logging
         case binding(BindingAction<State>)
         case verifyServer
         case saveComplate
-        case setErrorMessage(String)
+        case verifyFailed
         case showInsecureConnectionAlert
         case alert(PresentationAction<Alert>)
 
@@ -44,14 +42,7 @@ import Logging
 
     @Dependency(\.lanraragiService) var lanraragiService
     @Dependency(\.dismiss) var dismiss
-
-    // App Transport Security rejects plain HTTP to anything it does not consider local, which
-    // includes the 100.64.0.0/10 range Tailscale assigns. Alamofire wraps the URL error once.
-    static func isInsecureConnectionFailure(_ error: Error) -> Bool {
-        let underlying = (error.asAFError?.underlyingError ?? error) as NSError
-        return underlying.domain == NSURLErrorDomain
-            && underlying.code == NSURLErrorAppTransportSecurityRequiresSecureConnection
-    }
+    @Dependency(\.notificationBanner) var notificationBanner
 
     public var body: some Reducer<State, Action> {
         BindingReducer()
@@ -60,19 +51,19 @@ import Logging
             case .verifyServer:
                 state.isVerifying = true
                 return .run { [state] send in
-                    let serverInfo = try await lanraragiService.verifyClient(
-                        url: state.formUrl, apiKey: state.formKey
-                    )
-                    await send(.setServerProgress(serverInfo.supportsServerProgress(apiKey: state.formKey)))
-                    await send(.setLanraragiApiKey(state.formKey))
-                    await send(.setLanraragiUrl(state.formUrl))
+                    let connection = ServerConnection(url: state.formUrl, apiKey: state.formKey)
+                    let serverInfo = try await lanraragiService.verifyClient(connection: connection)
+                    await send(.setServerProgress(serverInfo.supportsServerProgress(apiKey: connection.apiKey)))
+                    await send(.setLanraragiApiKey(connection.apiKey))
+                    await send(.setLanraragiUrl(connection.url))
                     await send(.saveComplate)
                 } catch: { error, send in
                     logger.error("failed to verify lanraragi server. \(error)")
-                    if Self.isInsecureConnectionFailure(error) {
+                    if case .insecureConnection = error as? LANraragiError {
                         await send(.showInsecureConnectionAlert)
                     } else {
-                        await send(.setErrorMessage(error.localizedDescription))
+                        await send(.verifyFailed)
+                        await notificationBanner.showError(error.localizedDescription)
                     }
                 }
             case .showInsecureConnectionAlert:
@@ -90,8 +81,7 @@ import Logging
                 return .run { _ in
                     await self.dismiss()
                 }
-            case let .setErrorMessage(errorMessage):
-                state.errorMessage = errorMessage
+            case .verifyFailed:
                 state.isVerifying = false
                 return .none
             case .binding:
@@ -154,16 +144,6 @@ struct LANraragiConfigView: View {
                 focused = .apiKey
             } else {
                 store.send(.verifyServer)
-            }
-        }
-        .onChange(of: store.errorMessage) {
-            if !store.errorMessage.isEmpty {
-                showNotificationBanner(
-                    title: String(localized: "error"),
-                    subtitle: store.errorMessage,
-                    style: .danger
-                )
-                store.send(.setErrorMessage(""))
             }
         }
         .alert($store.scope(\.$alert, action: \.alert))

@@ -4,8 +4,7 @@ import OrderedCollections
 extension ArchiveReaderFeature {
     func loadStampsIfNeeded(state: State) -> Effect<Action> {
         guard state.shouldShowStamps,
-              !state.stamp.loading,
-              !state.stamp.loaded,
+              state.stamp.loadState == .idle,
               !state.pages.isEmpty else {
             return .none
         }
@@ -28,7 +27,7 @@ extension ArchiveReaderFeature {
         guard state.canUseStamps,
               let page = state.pages[id: pageId],
               !page.cached,
-              page.imageLoaded else {
+              case .loaded(_, awaitingSiblingReload: false) = page.loadState else {
             return .none
         }
         let target = StampCreationTarget(
@@ -108,8 +107,7 @@ extension ArchiveReaderFeature {
             applyDeletedStamp(target: target, state: &state)
             return .none
         case let .errorOccurred(message):
-            state.errorMessage = message
-            return .none
+            return presentError(message, state: &state)
         }
     }
 
@@ -200,8 +198,7 @@ extension ArchiveReaderFeature {
             applyDeletedChapter(target: target, state: &state)
             return .none
         case let .errorOccurred(message):
-            state.errorMessage = message
-            return .none
+            return presentError(message, state: &state)
         }
     }
 

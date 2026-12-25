@@ -101,7 +101,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         state.$showStamps = Shared(value: true)
         state.stamp.supported = false
         var page = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1)
-        page.imageLoaded = true
+        page.loadState = .loaded()
         state.pages = [page]
         let store = makeTestStore(initialState: state)
 
@@ -113,14 +113,12 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             position: ArchiveStampPosition(rawValue: "50,50")!
         ))
         XCTAssertTrue(store.state.showStamps)
-        XCTAssertNil(store.state.stamp.creationTarget)
+        XCTAssertEqual(store.state.stamp.mutation, .idle)
     }
 
     @MainActor
     func testOpeningReaderWithUnknownCapabilitiesDoesNotCheckServerVersion() async throws {
         configureReaderDefaults()
-        UserDefaults.standard.set("https://localhost", forKey: SettingsKey.lanraragiUrl)
-        UserDefaults.standard.set("apiKey", forKey: SettingsKey.lanraragiApiKey)
         let infoRequests = OSAllocatedUnfairLock(initialState: 0)
         stub(condition: isHost("localhost")) { @Sendable _ in
             HTTPStubsResponse(data: Data(), statusCode: 404, headers: nil)
@@ -136,7 +134,9 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
                 headers: ["Content-Type": "application/json"]
             )
         }
-        let service = LANraragiService(backgroundSessionConfiguration: .ephemeral)
+        let service = LANraragiService(
+            connection: ServerConnection(url: "https://localhost", apiKey: "apiKey")
+        )
         let database = try makeInMemoryDatabase()
         let store = makeTestStore(initialState: makeState()) {
             $0.lanraragiService = service
@@ -205,19 +205,19 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.createStampRequested(pageId: page.id, position: position))
         await store.receive(.stamp(.creationRequested(target: target))) {
-            $0.stamp.creationTarget = target
+            $0.stamp.mutation = .creating(target: target, text: "")
         }
-        await store.send(.stamp(.commentChanged("  New comment\n"))) { $0.stamp.comment = "  New comment\n" }
+        await store.send(.stamp(.textChanged("  New comment\n"))) {
+            $0.stamp.mutation = .creating(target: target, text: "  New comment\n")
+        }
         store.exhaustivity = .off(showSkippedAssertions: false)
-        await store.send(.stamp(.confirmCreation))
+        await store.send(.stamp(.confirmMutation))
         await store.receive(\.stamp.delegate.created)
         await store.receive(.stamp(.stampsLoadFinished(succeeded: true)))
         store.exhaustivity = .on
         await store.finish()
 
-        XCTAssertFalse(store.state.stamp.requestInFlight)
-        XCTAssertNil(store.state.stamp.creationTarget)
-        XCTAssertEqual(store.state.stamp.comment, "")
+        XCTAssertEqual(store.state.stamp.mutation, .idle)
         XCTAssertEqual(store.state.pages[id: page.id]?.stamps, [stamp])
         XCTAssertEqual(store.state.pages[id: siblingPage.id]?.stamps, [stamp])
         XCTAssertTrue(store.state.showStamps)
@@ -239,25 +239,33 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
         }
         var initialState = makeState(archiveId: "archive")
-        var page = PageFeature.State(archiveId: "archive", pageId: "page", pageNumber: 1, pageMode: .normal)
-        page.imageLoaded = true
+        var page = PageFeature.State(
+            archiveId: "archive",
+            pageId: "page",
+            pageNumber: 1,
+            pageMode: .normal,
+            loadState: .loaded()
+        )
         initialState.pages = [page]
-        let store = makeTestStore(initialState: initialState)
+        let recorder = NotificationBannerRecorder()
+        let store = makeTestStore(initialState: initialState) {
+            $0.notificationBanner = recorder.client
+        }
         store.exhaustivity = .off(showSkippedAssertions: false)
 
         await store.send(.createStampRequested(pageId: page.id, position: position))
         await store.receive(\.stamp.creationRequested)
-        await store.send(.stamp(.commentChanged("New comment")))
-        await store.send(.stamp(.confirmCreation))
+        await store.send(.stamp(.textChanged("New comment")))
+        await store.send(.stamp(.confirmMutation))
         await store.receive(\.stamp.created) {
-            $0.stamp.requestInFlight = false
+            $0.stamp.mutation = .idle
         }
         await store.receive(\.stamp.delegate.created) {
             $0.pages[id: page.id]?.stamps = [stamp]
         }
         await store.finish()
         XCTAssertEqual(store.state.pages[id: page.id]?.stamps, [stamp])
-        XCTAssertTrue(store.state.errorMessage.isEmpty)
+        XCTAssertTrue(recorder.errorMessages.isEmpty)
     }
 
     @MainActor
@@ -288,18 +296,16 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.addChapterTapped)
         await store.receive(.chapter(.creationRequested(target: target))) {
-            $0.chapter.creationTarget = target
+            $0.chapter.mutation = .creating(target: target, title: "")
         }
         await store.send(.chapter(.titleChanged("  New chapter\n"))) {
-            $0.chapter.title = "  New chapter\n"
+            $0.chapter.mutation = .creating(target: target, title: "  New chapter\n")
         }
         await store.send(.chapter(.confirmMutation)) {
-            $0.chapter.creationTarget = nil
-            $0.chapter.title = ""
-            $0.chapter.requestInFlight = true
+            $0.chapter.mutation = .submitting
         }
         await store.receive(.chapter(.saved(target: target, title: "New chapter"))) {
-            $0.chapter.requestInFlight = false
+            $0.chapter.mutation = .idle
         }
         await store.receive(.chapter(.delegate(.saved(target: target, title: "New chapter")))) {
             $0.allArchives[id: tankId]?.withLock { $0.toc = chapters }
@@ -337,16 +343,13 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.editChapterTapped(manualChapter.page))
         await store.receive(.chapter(.editingRequested(target: target, title: manualChapter.name))) {
-            $0.chapter.editingTarget = target
-            $0.chapter.title = manualChapter.name
+            $0.chapter.mutation = .editing(target: target, title: manualChapter.name)
         }
         await store.send(.chapter(.confirmDeletion)) {
-            $0.chapter.editingTarget = nil
-            $0.chapter.title = ""
-            $0.chapter.requestInFlight = true
+            $0.chapter.mutation = .submitting
         }
         await store.receive(.chapter(.deleted(target: target))) {
-            $0.chapter.requestInFlight = false
+            $0.chapter.mutation = .idle
         }
         await store.receive(.chapter(.delegate(.deleted(target: target)))) {
             $0.allArchives[id: tankId]?.withLock { $0.toc = [defaultChapter] }
@@ -374,17 +377,16 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.editStampRequested(pageId: page.id, stamp: stamp))
         await store.receive(.stamp(.editingRequested(target: target, content: stamp.content))) {
-            $0.stamp.editingTarget = target
-            $0.stamp.editText = "Original text"
+            $0.stamp.mutation = .editing(target: target, text: "Original text")
         }
-        await store.send(.stamp(.editTextChanged("  Updated text\n"))) { $0.stamp.editText = "  Updated text\n" }
-        await store.send(.stamp(.confirmEditing)) {
-            $0.stamp.editingTarget = nil
-            $0.stamp.editText = ""
-            $0.stamp.requestInFlight = true
+        await store.send(.stamp(.textChanged("  Updated text\n"))) {
+            $0.stamp.mutation = .editing(target: target, text: "  Updated text\n")
+        }
+        await store.send(.stamp(.confirmMutation)) {
+            $0.stamp.mutation = .submitting
         }
         await store.receive(.stamp(.updated(target: target, content: "Updated text"))) {
-            $0.stamp.requestInFlight = false
+            $0.stamp.mutation = .idle
         }
         await store.receive(.stamp(.delegate(.updated(target: target, content: "Updated text")))) {
             let updatedStamp = ArchiveStamp(id: "stamp", position: "25,30", content: "Updated text")
@@ -402,7 +404,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         stubDeleteArchiveStamp(stampId: "stamp")
         var initialState = makeState()
         var page = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1)
-        page.imageLoaded = true
+        page.loadState = .loaded()
         page.stamps = [stamp]
         initialState.pages = [page]
         let target = StampEditingTarget(
@@ -414,16 +416,13 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.editStampRequested(pageId: page.id, stamp: stamp))
         await store.receive(.stamp(.editingRequested(target: target, content: stamp.content))) {
-            $0.stamp.editingTarget = target
-            $0.stamp.editText = "Delete me"
+            $0.stamp.mutation = .editing(target: target, text: "Delete me")
         }
         await store.send(.stamp(.confirmDeletion)) {
-            $0.stamp.editingTarget = nil
-            $0.stamp.editText = ""
-            $0.stamp.requestInFlight = true
+            $0.stamp.mutation = .submitting
         }
         await store.receive(.stamp(.deleted(target: target))) {
-            $0.stamp.requestInFlight = false
+            $0.stamp.mutation = .idle
         }
         await store.receive(.stamp(.delegate(.deleted(target: target)))) {
             $0.pages[id: page.id]?.stamps = []
@@ -510,10 +509,9 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             archiveId: "archive",
             pageId: "1",
             pageNumber: 1,
-            pageMode: .normal
+            pageMode: .normal,
+            loadState: .loaded(imageURL)
         )
-        page.imageLoaded = true
-        page.storedImageURL = imageURL
         initialState.pages = [page]
 
         let store = Store(initialState: initialState) {
@@ -537,11 +535,14 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         cell.requestStampCreation(at: CGPoint(x: 80, y: 200))
 
         XCTAssertEqual(
-            store.stamp.creationTarget,
-            StampCreationTarget(
-                sourceArchiveId: "archive",
-                sourcePageNumber: 1,
-                position: ArchiveStampPosition(rawValue: "25,25")!
+            store.stamp.mutation,
+            .creating(
+                target: StampCreationTarget(
+                    sourceArchiveId: "archive",
+                    sourcePageNumber: 1,
+                    position: ArchiveStampPosition(rawValue: "25,25")!
+                ),
+                text: ""
             )
         )
     }
@@ -556,9 +557,9 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             archiveId: "archive",
             pageId: "1",
             pageNumber: 1,
-            pageMode: .normal
+            pageMode: .normal,
+            loadState: .loaded()
         )
-        page.imageLoaded = true
         initialState.pages = [page]
 
         let store = Store(initialState: initialState) {
@@ -580,7 +581,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         XCTAssertEqual(disabledLongPressCount(in: cell), 1)
         cell.requestStampCreation(at: CGPoint(x: cell.bounds.midX, y: cell.bounds.midY))
 
-        XCTAssertNil(store.stamp.creationTarget)
+        XCTAssertEqual(store.stamp.mutation, .idle)
     }
 
     @MainActor
@@ -590,8 +591,13 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         let stamp = ArchiveStamp(id: "stamp", position: "50,50", content: "Editable")
         var initialState = makeState(progress: 1)
         initialState.$showStamps = Shared(value: true)
-        var page = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1, pageMode: .normal)
-        page.imageLoaded = true
+        var page = PageFeature.State(
+            archiveId: "archive",
+            pageId: "1",
+            pageNumber: 1,
+            pageMode: .normal,
+            loadState: .loaded()
+        )
         page.stamps = [stamp]
         initialState.pages = [page]
 
@@ -627,15 +633,8 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         _ = overlay.perform(NSSelectorFromString("handleStampLongPress:"), with: longPress)
         await Task.yield()
 
-        XCTAssertEqual(
-            store.stamp.editingTarget,
-            StampEditingTarget(
-                stampId: "stamp",
-                sourceArchiveId: "archive",
-                sourcePageNumber: 1
-            )
-        )
-        XCTAssertEqual(store.stamp.editText, "Editable")
+        let expectedTarget = StampEditingTarget(stampId: "stamp", sourceArchiveId: "archive", sourcePageNumber: 1)
+        XCTAssertEqual(store.stamp.mutation, .editing(target: expectedTarget, text: "Editable"))
     }
 
     @MainActor
@@ -651,9 +650,9 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             archiveId: "archive",
             pageId: "1",
             pageNumber: 1,
-            pageMode: .normal
+            pageMode: .normal,
+            loadState: .loaded()
         )
-        page.imageLoaded = true
         initialState.pages = [page]
 
         let store = Store(initialState: initialState) {
@@ -1127,13 +1126,14 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         let sourceArchives = makeTankSourceArchives(secondPageCount: 2)
         let chapterFixture = makeTankoubonChapterFixture(tankId: tankId)
         stubTankoubonReader(tankId: tankId, sourceArchives: sourceArchives, sourceTOCs: chapterFixture.sourceTOCs)
-        let service = try await makeStubbedPageDownloadService(
+        let services = try await makeStubbedPageDownloadService(
             for: self, archiveIds: [tankId] + sourceArchives.map(\.id)
         )
         let database = try makeInMemoryDatabase()
         let store = makeTestStore(initialState: makeState(archiveId: tankId, progress: 2)) {
             $0.appDatabase = database
-            $0.lanraragiService = service
+            $0.lanraragiService = services.api
+            $0.cacheDownloadService = services.cache
         }
         store.exhaustivity = .off(showSkippedAssertions: false)
 
@@ -1162,22 +1162,20 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         var initialState = makeState(archiveId: archiveId)
         initialState.pages = makePageStates(count: 3, archiveId: archiveId)
         initialState.currentPageIndex = 1
+        let recorder = NotificationBannerRecorder()
         let store = makeTestStore(initialState: initialState) {
             $0.appDatabase = database
+            $0.notificationBanner = recorder.client
         }
 
         await store.send(.setThumbnail) {
             $0.settingThumbnail = true
         }
-        await store.receive(.setSuccess(String(localized: "archive.thumbnail.set"))) {
-            $0.successMessage = String(localized: "archive.thumbnail.set")
-        }
-        await store.receive(.finishThumbnailLoading) {
+        await store.receive(.finishThumbnailLoading(updatedArchiveId: archiveId)) {
             $0.settingThumbnail = false
-            $0.allArchives[id: archiveId]?.withLock {
-                $0.refresh = true
-            }
         }
+        await store.finish()
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.thumbnail.set")])
 
         let savedThumbnail = try database.readArchiveThumbnail(archiveId)
         XCTAssertEqual(savedThumbnail?.thumbnail, thumbnailData)
@@ -1198,25 +1196,100 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         var initialState = makeState(archiveId: tankId)
         initialState.pages = makePageStates(archiveId: tankId, sourceArchives: sourceArchives)
         initialState.currentPageIndex = 2
+        let recorder = NotificationBannerRecorder()
         let store = makeTestStore(initialState: initialState) {
             $0.appDatabase = database
+            $0.notificationBanner = recorder.client
         }
 
         await store.send(.setThumbnail) {
             $0.settingThumbnail = true
         }
-        await store.receive(.setSuccess(String(localized: "archive.thumbnail.set"))) {
-            $0.successMessage = String(localized: "archive.thumbnail.set")
-        }
-        await store.receive(.finishThumbnailLoading) {
+        await store.receive(.finishThumbnailLoading(updatedArchiveId: tankId)) {
             $0.settingThumbnail = false
-            $0.allArchives[id: tankId]?.withLock {
-                $0.refresh = true
-            }
         }
+        await store.finish()
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.thumbnail.set")])
 
         let savedThumbnail = try database.readArchiveThumbnail(tankId)
         XCTAssertEqual(savedThumbnail?.thumbnail, thumbnailData)
+    }
+
+    @MainActor
+    func testSetThumbnailFailureKeepsUpdatedArchiveIdNil() async throws {
+        configureReaderDefaults()
+        try await configureTestServer()
+
+        let archiveId = "archive"
+        stub(condition: isHost("localhost")
+            && isPath("/api/archives/\(archiveId)/thumbnail")
+            && isMethodPUT()) { @Sendable _ in
+            HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
+        }
+
+        var initialState = makeState(archiveId: archiveId)
+        initialState.pages = makePageStates(count: 2, archiveId: archiveId)
+
+        let recorder = NotificationBannerRecorder()
+        let store = makeTestStore(initialState: initialState) {
+            $0.notificationBanner = recorder.client
+        }
+        store.exhaustivity = .off
+        await store.send(.setThumbnail) {
+            $0.settingThumbnail = true
+        }
+        await store.receive(.finishThumbnailLoading(updatedArchiveId: nil)) {
+            $0.settingThumbnail = false
+        }
+        await store.finish()
+        XCTAssertFalse(recorder.errorMessages.isEmpty)
+        XCTAssertTrue(recorder.successMessages.isEmpty)
+    }
+
+    @MainActor
+    func testFinishThumbnailLoadingRefreshesMatchingGridNonceAcrossTabs() async throws {
+        let fixture = makeThumbnailRefreshAppState(targetId: "arc-target", otherId: "arc-other")
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: fixture.state) {
+            AppFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
+
+        await store.send(.library(.path(.element(
+            id: fixture.readerID, action: .reader(.finishThumbnailLoading(updatedArchiveId: nil))
+        ))))
+
+        await store.send(.library(.path(.element(
+            id: fixture.readerID, action: .reader(.finishThumbnailLoading(updatedArchiveId: "arc-target"))
+        )))) {
+            $0.library.archiveList.refreshThumbnail(id: "arc-target")
+            $0.search.root.archiveList.refreshThumbnail(id: "arc-target")
+            $0.category.path[id: fixture.categoryID, case: \.categoryArchives]?
+                .archiveList.refreshThumbnail(id: "arc-target")
+            $0.search.path[id: fixture.searchID, case: \.search]?
+                .archiveList.refreshThumbnail(id: "arc-target")
+            $0.library.path[id: fixture.cacheID, case: \.cache]?.archives[id: "arc-target"]?.nonce = 1
+        }
+        await store.finish()
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.thumbnail.set")])
+        XCTAssertEqual(store.state.library.archiveList.archives[id: "arc-target"]?.nonce, 1)
+        XCTAssertEqual(store.state.library.archiveList.archives[id: "arc-other"]?.nonce, 0)
+        XCTAssertEqual(store.state.search.root.archiveList.archivesToDisplay[id: "arc-target"]?.nonce, 1)
+        XCTAssertEqual(
+            store.state.category.path[id: fixture.categoryID, case: \.categoryArchives]?
+                .archiveList.archives[id: "arc-target"]?.nonce,
+            1
+        )
+        XCTAssertEqual(
+            store.state.search.path[id: fixture.searchID, case: \.search]?
+                .archiveList.archivesToDisplay[id: "arc-other"]?.nonce,
+            0
+        )
+        XCTAssertEqual(
+            store.state.library.path[id: fixture.cacheID, case: \.cache]?.archives[id: "arc-other"]?.nonce,
+            0
+        )
     }
 
     @MainActor
@@ -1312,8 +1385,10 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         var initialState = makeState(isNew: true)
         initialState.pages = makePageStates(count: 4)
         initialState.$serverProgress = SharedReader(value: true)
+        let recorder = NotificationBannerRecorder()
         let store = makeTestStore(initialState: initialState) {
             $0.continuousClock = clock
+            $0.notificationBanner = recorder.client
         }
 
         await store.send(.visiblePageChanged(1)) {
@@ -1334,7 +1409,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await fulfillment(of: [progressUpdated], timeout: 5)
         await store.finish()
         XCTAssertFalse(store.state.allArchives[id: "archive"]!.wrappedValue.isNew)
-        XCTAssertTrue(store.state.errorMessage.isEmpty)
+        XCTAssertTrue(recorder.errorMessages.isEmpty)
     }
 
     @MainActor
@@ -1570,7 +1645,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     func testLoadCachedRestoresPersistedProgress() async throws {
         configureReaderDefaults()
         let id = "cachedRestoreArchive"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock {
@@ -1622,7 +1697,10 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         )
         state.pages = makePageStates(count: 4, archiveId: "current")
         state.currentPageIndex = 3
-        state.chapter.title = "Draft for the previous archive"
+        let previousTarget = ChapterMutationTarget(
+            readerArchiveId: "current", readerPageNumber: 4, sourceArchiveId: "current", sourcePageNumber: 4
+        )
+        state.chapter.mutation = .creating(target: previousTarget, title: "Draft for the previous archive")
         let store = makeTestStore(initialState: state) {
             $0.appDatabase = database
         }
@@ -1631,7 +1709,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await store.send(.loadNextArchive) {
             $0.currentArchiveId = "next"
             $0.pages = []
-            $0.chapter.title = ""
+            $0.chapter.mutation = .idle
         }
         await store.receive(.extractArchive)
         await store.receive(\.finishExtracting)
@@ -1645,7 +1723,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     func testPullingToThePreviousCachedArchiveOpensItOffline() async throws {
         configureReaderDefaults()
         let previousId = "cachedPreviousArchive"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(previousId, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(previousId, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock {
@@ -1679,7 +1757,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     func testLoadCachedFromStartIgnoresPersistedProgress() async throws {
         configureReaderDefaults()
         let id = "cachedFromStartArchive"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock {
@@ -1723,7 +1801,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     func testLoadCachedRestartsFinishedArchiveWhenSettingEnabled() async throws {
         configureReaderDefaults(restartFinished: true)
         let id = "cachedRestartFinishedArchive"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock {
@@ -1773,7 +1851,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     func testCachedReadUpdatesCacheGridProgress() async throws {
         configureReaderDefaults()
         let id = "cachedGridProgressArchive"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock {
@@ -1843,7 +1921,12 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             CacheFeature()
         } withDependencies: {
             $0.appDatabase = database
+            $0.cacheDownloadService = CacheDownloadService(
+                connectionProvider: { ServerConnection() },
+                sessionConfiguration: .ephemeral
+            )
         }
+        store.timeout = .seconds(5)
         await store.send(.toggleSelectionMode) { $0.isSelecting = true }
         await store.send(.toggleSelection(ids[0])) { $0.selected = [ids[0]] }
         await store.send(.toggleSelection(ids[1])) { $0.selected = [ids[0], ids[1]] }
@@ -1851,7 +1934,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await store.send(.toggleSelection(ids[2])) { $0.selected = [ids[0], ids[2]] }
         await store.send(.removeSelected)
         for id in [ids[0], ids[2]] {
-            await store.receive(.removeCache(id)) {
+            await store.receive(.removeCacheSucceeded(id)) {
                 $0.archives.remove(id: id)
                 $0.selected.remove(id)
             }
@@ -1905,7 +1988,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     @MainActor
     func testCacheFeatureLoadCountsValidPagesAndStopsWhenDownloadsHaveEnded() async throws {
         let id = "cacheProgressPolling"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         for filename in ["0.jpg", "1.jpg", "1.png", "4.jpg", "notes.txt"] {
@@ -1944,13 +2027,13 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
                     cached: true
                 )
             ]
-            $0.downloading[id] = PageProgress(current: 0, total: 3)
+            $0.downloads[id] = CacheFeature.DownloadState(current: 0, total: 3)
         }
         await store.receive(.updateProgressInDownloading(id, 1)) {
-            $0.downloading[id]?.current = 1
+            $0.downloads[id]?.current = 1
         }
         await store.receive(.cacheDownloadFailed(id)) {
-            $0.failedDownloads.insert(id)
+            $0.downloads[id]?.phase = .failed
         }
         await task.finish()
 
@@ -1960,7 +2043,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     @MainActor
     func testCacheFeatureLoadMarksCompleteDownloadWithoutAnotherPollingDelay() async throws {
         let id = "cacheProgressComplete"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         for page in 1...2 {
@@ -1999,10 +2082,10 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
                     cached: true
                 )
             ]
-            $0.downloading[id] = PageProgress(current: 0, total: 2)
+            $0.downloads[id] = CacheFeature.DownloadState(current: 0, total: 2)
         }
         await store.receive(.removeItemFromDownloading(id)) {
-            $0.downloading.removeValue(forKey: id)
+            $0.downloads.removeValue(forKey: id)
         }
         await task.finish()
 
@@ -2046,7 +2129,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         initialState.pages = makePageStates(count: 2)
         initialState.pages[0].imageAspectRatio = 0.7
         let storedURL = URL(fileURLWithPath: "/tmp/archive/1.jpg")
-        initialState.pages[0].storedImageURL = storedURL
+        initialState.pages[0].loadState = .loaded(storedURL)
         initialState.currentPageIndex = 0
         let splittingPageId = initialState.pages[0].id
         let store = makeTestStore(initialState: initialState)
@@ -2056,15 +2139,15 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             action: .storedImageResolved(shouldDisplayAsSplitPages: true)
         ))) {
             $0.pages[0].pageMode = .right
-            $0.pages[0].imageLoaded = true
+            $0.pages[0].loadState = .loaded(storedURL)
             var sibling = loadedPageState(
                 archiveId: "archive",
                 pageId: "1",
                 pageNumber: 1,
-                pageMode: .left
+                pageMode: .left,
+                storedImageURL: storedURL
             )
             sibling.imageAspectRatio = 0.7
-            sibling.storedImageURL = storedURL
             $0.pages.insert(sibling, at: 1)
             $0.estimatedPageAspectRatio = 0.7
         }
@@ -2095,13 +2178,147 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         store.exhaustivity = .off
 
         await store.send(.page(.element(id: fixture.trailingId, action: .load(true)))) {
-            $0.pages[id: fixture.leadingId]?.imageLoaded = false
+            $0.pages[id: fixture.trailingId]?.loadState = .loading()
+            $0.pages[id: fixture.leadingId]?.loadState = .loaded(awaitingSiblingReload: true)
         }
         await store.receive(\.page[id: fixture.trailingId].setError)
         await store.finish()
 
         XCTAssertEqual(store.state.pages.map(\.id), [fixture.leadingId, fixture.trailingId])
-        XCTAssertEqual(store.state.pages[id: fixture.leadingId]?.imageLoaded, true)
+        XCTAssertEqual(store.state.pages[id: fixture.trailingId]?.pageMode, .left)
+        if case let .failed(message) = store.state.pages[id: fixture.trailingId]?.loadState {
+            XCTAssertFalse(message.isEmpty)
+        } else {
+            XCTFail("Expected failed state on trailing page")
+        }
+        XCTAssertNil(store.state.pages[id: fixture.trailingId]?.pendingSplitMode)
+        XCTAssertEqual(store.state.pages[id: fixture.leadingId]?.loadState, .loaded())
+    }
+
+    @MainActor
+    func testFailedReloadOfForwardSplitHalfKeepsBothHalvesOnDiskReloadAndRetry() async throws {
+        try await assertFailedReloadPreservesHalvesAfterDiskReloadAndRetry(
+            priorityLeft: false,
+            backwardEntered: false
+        )
+        try await assertFailedReloadPreservesHalvesAfterDiskReloadAndRetry(
+            priorityLeft: true,
+            backwardEntered: false
+        )
+    }
+
+    @MainActor
+    func testFailedReloadOfBackwardEnteredSplitHalfDoesNotInsertThirdPage() async throws {
+        try await assertFailedReloadPreservesHalvesAfterDiskReloadAndRetry(
+            priorityLeft: false,
+            backwardEntered: true
+        )
+        try await assertFailedReloadPreservesHalvesAfterDiskReloadAndRetry(
+            priorityLeft: true,
+            backwardEntered: true
+        )
+    }
+
+    @MainActor
+    func testFailedReloadOfLeadingSplitHalfDoesNotInsertThirdPageOnBackwardReturn() async throws {
+        try await configureTestServer()
+        configureReaderDefaults(splitWideImage: true)
+        let archiveId = "reload-leading-split-backward-return"
+        let folder = try XCTUnwrap(PageStorage.downloadPath)
+            .appendingPathComponent(archiveId, conformingTo: .folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try makeReaderPageData().write(to: folder.appendingPathComponent("1.png"))
+        stubReaderPageFailure(path: "/1")
+
+        var fixture = makeLoadedSplitPageFixture(archiveId: archiveId, priorityLeft: false)
+        fixture.state.currentPageIndex = 0
+        let store = makeTestStore(initialState: fixture.state) { $0.continuousClock = ImmediateClock() }
+        store.exhaustivity = .off
+
+        await store.send(.page(.element(id: fixture.leadingId, action: .load(true))))
+        await store.receive(\.page[id: fixture.leadingId].setError)
+        await store.finish()
+
+        await store.send(.visiblePageChanged(1))
+        await store.send(.navigate(.previous, source: .tap))
+        XCTAssertNil(store.state.pages[id: fixture.leadingId]?.pendingSplitMode)
+        await store.send(.visiblePageChanged(0))
+        await store.send(.page(.element(id: fixture.leadingId, action: .load(false))))
+        await store.receive(\.page[id: fixture.leadingId].storedImageResolved)
+        await store.finish()
+
+        XCTAssertEqual(store.state.pages.map(\.id), [fixture.leadingId, fixture.trailingId])
+        XCTAssertEqual(store.state.pages.map(\.pageMode), [.right, .left])
+        XCTAssertNil(store.state.pages[id: fixture.leadingId]?.pendingSplitMode)
+        assertAllSplitHalvesLoaded(in: store.state, expectedFileName: "1.png")
+    }
+
+    @MainActor
+    func testForcedReloadClearsPendingSplitResolution() async throws {
+        try await configureTestServer()
+        configureReaderDefaults(splitWideImage: true)
+        stubReaderPageFailure(path: "/1")
+        var fixture = makeLoadedSplitPageFixture(archiveId: "reload-clear-pending", priorityLeft: false)
+        fixture.state.collectionScrolling = true
+        fixture.state.pendingSplitResolutions[fixture.trailingId] = true
+        let store = makeTestStore(initialState: fixture.state)
+        store.exhaustivity = .off
+
+        await store.send(.page(.element(id: fixture.trailingId, action: .load(true))))
+        XCTAssertNil(store.state.pendingSplitResolutions[fixture.trailingId])
+
+        await store.receive(\.page[id: fixture.trailingId].setError)
+        await store.finish()
+
+        await store.send(.collectionScrollStarted)
+        await store.send(.page(.element(
+            id: fixture.trailingId,
+            action: .storedImageResolved(shouldDisplayAsSplitPages: true)
+        )))
+        XCTAssertEqual(store.state.pendingSplitResolutions[fixture.trailingId], true)
+
+        await store.send(.page(.element(id: fixture.trailingId, action: .setError("stale"))))
+        XCTAssertNil(store.state.pendingSplitResolutions[fixture.trailingId])
+    }
+
+    @MainActor
+    func testScrollingAwayDuringInFlightSplitReloadPreservesSplitHalf() async throws {
+        try await configureTestServer()
+        configureReaderDefaults(splitWideImage: true)
+        let archiveId = "reload-split-in-flight-scroll"
+        let folder = try XCTUnwrap(PageStorage.downloadPath)
+            .appendingPathComponent(archiveId, conformingTo: .folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let imageData = makeReaderPageData()
+        stub(condition: isHost("localhost") && isPath("/1") && isMethodGET()) { @Sendable _ in
+            _ = release.wait(timeout: .now() + 5)
+            return HTTPStubsResponse(data: imageData, statusCode: 200, headers: ["Content-Type": "image/png"])
+        }
+
+        let fixture = makeLoadedSplitPageFixture(archiveId: archiveId, priorityLeft: false)
+        let store = makeTestStore(initialState: fixture.state) { $0.continuousClock = ImmediateClock() }
+        store.exhaustivity = .off
+
+        await store.send(.page(.element(id: fixture.trailingId, action: .load(true))))
+        XCTAssertEqual(store.state.pages[id: fixture.trailingId]?.loadState, .loading())
+        XCTAssertEqual(store.state.pages[id: fixture.trailingId]?.pageMode, .left)
+
+        await store.send(.visiblePageChanged(0))
+        await store.send(.visiblePageChanged(1))
+        XCTAssertEqual(store.state.pages[id: fixture.trailingId]?.loadState, .loading())
+        XCTAssertNil(store.state.pages[id: fixture.trailingId]?.pendingSplitMode)
+        XCTAssertEqual(store.state.pages[id: fixture.trailingId]?.pageMode, .left)
+
+        release.signal()
+        await store.receive(\.page[id: fixture.trailingId].storedImageResolved)
+        await store.finish()
+
+        XCTAssertEqual(store.state.pages.map(\.id), [fixture.leadingId, fixture.trailingId])
+        XCTAssertEqual(store.state.pages.map(\.pageMode), [.right, .left])
+        assertAllSplitHalvesLoaded(in: store.state, expectedFileName: "1.png")
     }
 
     @MainActor
@@ -2109,7 +2326,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         try await configureTestServer()
         configureReaderDefaults(splitWideImage: true)
         let archiveId = "reload-split-narrow"
-        let folder = try XCTUnwrap(LANraragiService.downloadPath)
+        let folder = try XCTUnwrap(PageStorage.downloadPath)
             .appendingPathComponent(archiveId, conformingTo: .folder)
         defer { try? FileManager.default.removeItem(at: folder) }
         stubReaderPage(path: "/1", data: makeReaderPageData(size: CGSize(width: 100, height: 200)))
@@ -2135,7 +2352,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         try await configureTestServer()
         configureReaderDefaults(splitWideImage: true, splitPiorityLeft: priorityLeft)
         let archiveId = "reload-split-\(priorityLeft ? "left" : "right")"
-        let folder = try XCTUnwrap(LANraragiService.downloadPath)
+        let folder = try XCTUnwrap(PageStorage.downloadPath)
             .appendingPathComponent(archiveId, conformingTo: .folder)
         defer { try? FileManager.default.removeItem(at: folder) }
         stubReaderPage(path: "/1", data: makeReaderPageData())
@@ -2146,10 +2363,11 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         store.exhaustivity = .off
 
         await store.send(.page(.element(id: fixture.trailingId, action: .load(true)))) {
-            $0.pages[id: fixture.trailingId]?.pageMode = .loading
-            $0.pages[id: fixture.trailingId]?.pendingSplitMode = trailingMode
-            $0.pages[id: fixture.leadingId]?.imageLoaded = false
+            $0.pages[id: fixture.trailingId]?.loadState = .loading()
+            $0.pages[id: fixture.leadingId]?.loadState = .loaded(awaitingSiblingReload: true)
         }
+        XCTAssertEqual(store.state.pages[id: fixture.trailingId]?.pageMode, trailingMode)
+        XCTAssertNil(store.state.pages[id: fixture.trailingId]?.pendingSplitMode)
         await store.receive(\.page[id: fixture.trailingId].storedImageResolved)
         await store.finish()
 
@@ -2165,8 +2383,112 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             file: file,
             line: line
         )
-        XCTAssertEqual(store.state.pages.map(\.imageLoaded), [true, true], file: file, line: line)
+        assertAllSplitHalvesLoaded(in: store.state, expectedFileName: "1.png", file: file, line: line)
+        XCTAssertEqual(
+            store.state.pages.map(\.imageAspectRatio),
+            [0.5, 0.5],
+            file: file,
+            line: line
+        )
         XCTAssertEqual(store.state.currentPageIndex, 1, file: file, line: line)
+    }
+
+    @MainActor
+    private func assertFailedReloadPreservesHalvesAfterDiskReloadAndRetry(
+        priorityLeft: Bool,
+        backwardEntered: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await configureTestServer()
+        configureReaderDefaults(splitWideImage: true, splitPiorityLeft: priorityLeft)
+        let entry = backwardEntered ? "backward" : "forward"
+        let priority = priorityLeft ? "left" : "right"
+        let archiveId = "reload-split-recover-\(entry)-\(priority)"
+        let folder = try XCTUnwrap(PageStorage.downloadPath).appendingPathComponent(archiveId, conformingTo: .folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try makeReaderPageData().write(to: folder.appendingPathComponent("1.png"))
+
+        let failureStub = stubReaderPageFailure(path: "/1")
+        let fixture = makeLoadedSplitPageFixture(
+            archiveId: archiveId, priorityLeft: priorityLeft, backwardEntered: backwardEntered
+        )
+        let store = makeTestStore(initialState: fixture.state) { $0.continuousClock = ImmediateClock() }
+        store.exhaustivity = .off
+
+        await store.send(.page(.element(id: fixture.trailingId, action: .load(true))))
+        await store.receive(\.page[id: fixture.trailingId].setError)
+        await store.finish()
+        assertSplitPair(in: store.state, fixture: fixture, priorityLeft: priorityLeft, expectFailedTrailing: true,
+                        file: file, line: line)
+
+        await store.send(.visiblePageChanged(0))
+        await store.send(.visiblePageChanged(1))
+        await store.send(.page(.element(id: fixture.trailingId, action: .load(false))))
+        await store.receive(\.page[id: fixture.trailingId].storedImageResolved)
+        await store.finish()
+        assertSplitPair(in: store.state, fixture: fixture, priorityLeft: priorityLeft, expectedAspectRatio: 0.5,
+                        file: file, line: line)
+
+        await store.send(.page(.element(id: fixture.trailingId, action: .load(true))))
+        await store.receive(\.page[id: fixture.trailingId].setError)
+        await store.finish()
+
+        HTTPStubs.removeStub(failureStub)
+        stubReaderPage(path: "/1", data: makeReaderPageData(size: CGSize(width: 400, height: 100)))
+        await store.send(.page(.element(id: fixture.trailingId, action: .load(true))))
+        await store.receive(\.page[id: fixture.trailingId].storedImageResolved)
+        await store.finish()
+        assertSplitPair(in: store.state, fixture: fixture, priorityLeft: priorityLeft, expectedAspectRatio: 0.25,
+                        file: file, line: line)
+    }
+
+    private func assertSplitPair(
+        in state: ArchiveReaderFeature.State,
+        fixture: LoadedSplitPageFixture,
+        priorityLeft: Bool,
+        expectFailedTrailing: Bool = false,
+        expectedAspectRatio: Double? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let leadingMode = PageMode.preferredSplitMode(priorityLeft: priorityLeft)
+        let trailingMode = PageMode.trailingSplitMode(priorityLeft: priorityLeft)
+        XCTAssertEqual(state.pages.map(\.id), [fixture.leadingId, fixture.trailingId], file: file, line: line)
+        XCTAssertEqual(state.pages.map(\.pageMode), [leadingMode, trailingMode], file: file, line: line)
+        XCTAssertNil(state.pages[id: fixture.trailingId]?.pendingSplitMode, file: file, line: line)
+        if expectFailedTrailing {
+            if case .failed = state.pages[id: fixture.trailingId]?.loadState {} else {
+                XCTFail("Expected failed loadState", file: file, line: line)
+            }
+        } else {
+            assertAllSplitHalvesLoaded(in: state, expectedFileName: "1.png", file: file, line: line)
+        }
+        if let expectedAspectRatio {
+            XCTAssertEqual(
+                state.pages.map(\.imageAspectRatio),
+                [expectedAspectRatio, expectedAspectRatio],
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    private func assertAllSplitHalvesLoaded(
+        in state: ArchiveReaderFeature.State,
+        expectedFileName: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        for page in state.pages {
+            if case let .loaded(url, awaitingSiblingReload) = page.loadState {
+                XCTAssertFalse(awaitingSiblingReload, file: file, line: line)
+                XCTAssertEqual(url?.lastPathComponent, expectedFileName, file: file, line: line)
+            } else {
+                XCTFail("Expected loaded state, got \(page.loadState)", file: file, line: line)
+            }
+        }
     }
 
     @MainActor
@@ -2182,28 +2504,36 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.load(false))
         await store.receive(\.storedImageResolved)
-        XCTAssertEqual(store.state.storedImageURL?.standardizedFileURL, pageURL.standardizedFileURL)
+        guard case let .loaded(loadedURL, false) = store.state.loadState else {
+            return XCTFail("Expected loaded state, got \(store.state.loadState)")
+        }
+        XCTAssertEqual(loadedURL?.standardizedFileURL, pageURL.standardizedFileURL)
         XCTAssertNotNil(store.state.imageAspectRatio)
 
         await store.send(.load(true)) {
-            $0.storedImageURL = nil
+            $0.loadState = .loading()
         }
         await store.receive(\.setError)
         await store.finish()
-        XCTAssertNil(store.state.storedImageURL)
+        if case .failed = store.state.loadState {} else {
+            XCTFail("Expected failed state, got \(store.state.loadState)")
+        }
     }
 
     @MainActor
-    func testPageCellRendersFromStoredURLAndShowsErrorsOnConfigure() throws {
+    func testPageCellRendersFromStoredURLAndShowsErrorsOnConfigure() async throws {
         let imageURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("stored-url-\(UUID().uuidString).jpg")
         let good = makeReaderPageData()
         try good.write(to: imageURL)
         defer { try? FileManager.default.removeItem(at: imageURL) }
-        var loaded = PageFeature.State(archiveId: UUID().uuidString, pageId: "/cell-url", pageNumber: 1)
-        loaded.pageMode = .normal
-        loaded.imageLoaded = true
-        loaded.storedImageURL = imageURL
+        let loaded = PageFeature.State(
+            archiveId: UUID().uuidString,
+            pageId: "/cell-url",
+            pageNumber: 1,
+            pageMode: .normal,
+            loadState: .loaded(imageURL)
+        )
         let cell = UIPageCell(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
         cell.configure(with: Store(initialState: loaded) { PageFeature() }, fitPageWidth: false,
                        showsStamps: false, onCreateStamp: { _ in }, onEditStamp: { _ in })
@@ -2212,13 +2542,31 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         XCTAssertEqual(rendered?.isSymbolImage, false)
         XCTAssertEqual(rendered?.cgImage?.width, UIImage(data: good)?.cgImage?.width)
 
-        var failed = PageFeature.State(archiveId: UUID().uuidString, pageId: "/cell-error", pageNumber: 1)
-        failed.imageLoaded = true
-        failed.errorMessage = "Page failed"
-        cell.configure(with: Store(initialState: failed) { PageFeature() }, fitPageWidth: false,
+        var failed = PageFeature.State(
+            archiveId: UUID().uuidString,
+            pageId: "/cell-error",
+            pageNumber: 1,
+            pageMode: .left,
+            loadState: .failed("Page failed"),
+            cached: true
+        )
+        let folder = try XCTUnwrap(failed.folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try good.write(to: folder.appendingPathComponent("1.png"))
+        failed.$splitImage = SharedReader(value: true)
+        let failedStore = Store(initialState: failed) { PageFeature() }
+        cell.configure(with: failedStore, fitPageWidth: false,
                        showsStamps: false, onCreateStamp: { _ in }, onEditStamp: { _ in })
 
         XCTAssertTrue(visibleSubviews(of: UILabel.self, in: cell).contains { $0.text == "Page failed" })
+
+        await failedStore.send(.load(false)).finish()
+        await Task.yield()
+        XCTAssertFalse(visibleSubviews(of: UILabel.self, in: cell).contains { $0.text == "Page failed" })
+        let splitRendered = visibleSubviews(of: UIImageView.self, in: cell).compactMap(\.image).last
+        XCTAssertEqual(splitRendered?.isSymbolImage, false)
+        XCTAssertEqual(splitRendered?.cgImage?.width, 100)
     }
 
     @MainActor
@@ -2236,7 +2584,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             action: .storedImageResolved(shouldDisplayAsSplitPages: true)
         ))) {
             $0.pages[0].pageMode = .right
-            $0.pages[0].imageLoaded = true
+            $0.pages[0].loadState = .loaded()
             $0.pages.insert(
                 loadedPageState(
                     archiveId: "archive",
@@ -2265,7 +2613,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             action: .storedImageResolved(shouldDisplayAsSplitPages: true)
         ))) {
             $0.pages[2].pageMode = .right
-            $0.pages[2].imageLoaded = true
+            $0.pages[2].loadState = .loaded()
             $0.pages.insert(
                 loadedPageState(
                     archiveId: "archive",
@@ -2285,7 +2633,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         initialState.$splitImage = SharedReader(value: true)
         var pages = makePageStates(count: 3)
         pages[1].pageMode = .left
-        pages[1].imageLoaded = true
+        pages[1].loadState = .loaded()
         initialState.pages = pages
         initialState.currentPageIndex = 1
         let splittingPageId = initialState.pages[1].id
@@ -2334,7 +2682,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             )
             $0.pages[2].pageMode = .left
             $0.pages[2].pendingSplitMode = nil
-            $0.pages[2].imageLoaded = true
+            $0.pages[2].loadState = .loaded()
             $0.currentPageIndex = 2
         }
     }
@@ -2362,7 +2710,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             $0.collectionScrolling = false
             $0.pendingSplitResolutions = [:]
             $0.pages[1].pageMode = .right
-            $0.pages[1].imageLoaded = true
+            $0.pages[1].loadState = .loaded()
             $0.pages.insert(
                 loadedPageState(
                     archiveId: "archive",
@@ -2396,7 +2744,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             $0.collectionScrolling = false
             $0.pendingSplitResolutions = [:]
             $0.pages[0].pageMode = .right
-            $0.pages[0].imageLoaded = true
+            $0.pages[0].loadState = .loaded()
             $0.pages.insert(
                 loadedPageState(
                     archiveId: "archive",
@@ -2482,7 +2830,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await waitForScrollRequestToFinish(store)
         await waitForPageToLoad(store, pageId: "2-normal")
 
-        XCTAssertTrue(store.pages[id: "2-normal"]?.imageLoaded == true)
+        assertPageSettled(store, pageId: "2-normal")
         _ = controller
     }
 
@@ -2499,8 +2847,8 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await waitForPageToLoad(store, pageId: "3-normal")
         await waitForPageToLoad(store, pageId: "4-normal")
 
-        XCTAssertTrue(store.pages[id: "3-normal"]?.imageLoaded == true)
-        XCTAssertTrue(store.pages[id: "4-normal"]?.imageLoaded == true)
+        assertPageSettled(store, pageId: "3-normal")
+        assertPageSettled(store, pageId: "4-normal")
         _ = controller
     }
 
@@ -2520,7 +2868,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await waitForPageToLoad(store, pageId: "3-normal")
 
         XCTAssertFalse(controller.collectionView.indexPathsForVisibleItems.contains(IndexPath(item: 2, section: 0)))
-        XCTAssertTrue(store.pages[id: "3-normal"]?.imageLoaded == true)
+        assertPageSettled(store, pageId: "3-normal")
     }
 
     @MainActor
@@ -2621,7 +2969,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         initialState.$splitImage = SharedReader(value: true)
         var pages = makeDisplayedPageStates(count: 3)
         pages[1].pageMode = .left
-        pages[1].imageLoaded = true
+        pages[1].loadState = .loaded()
         initialState.pages = pages
         initialState.currentPageIndex = 1
 
@@ -2766,10 +3114,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         }
         var readerState = makeState(progress: 2)
         readerState.pages = makeDisplayedPageStates(count: 4)
-        readerState.sliderPreview.previewVisible = true
-        readerState.sliderPreview.previewPageIndex = 1
-        readerState.sliderPreview.previewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
-        readerState.sliderPreview.previewLoading = true
+        readerState.sliderPreview.activeDragIndex = 1
         readerState.sliderPreview.thumbnailJobsById = [42: "archive"]
         readerState.sliderPreview.readyThumbnailPages = Set([1, 2])
         readerState.sliderPreview.previewStatus = [1: .stored, 2: .fetching]
@@ -2795,7 +3140,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         guard case let .reader(coveredReader) = store.state.path[id: readerID] else {
             return XCTFail("Expected reader to remain in stack beneath details")
         }
-        XCTAssertTrue(coveredReader.sliderPreview.previewVisible)
+        XCTAssertEqual(coveredReader.sliderPreview.activeDragIndex, 1)
         XCTAssertEqual(coveredReader.sliderPreview.thumbnailJobsById, [42: "archive"])
 
         // Popping the reader from the stack cancels its in-flight polling effect automatically.
@@ -2888,7 +3233,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         var initialState = makeState(progress: 2, autoPageInterval: 1)
         initialState.pages = makePageStates(count: 3)
         initialState.currentPageIndex = 1
-        initialState.pages[1].imageLoaded = true
+        initialState.pages[1].loadState = .loaded()
         let store = makeTestStore(initialState: initialState) {
             $0.continuousClock = clock
         }
@@ -2918,19 +3263,11 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         configureReaderDefaults()
         var initialState = makeState(progress: 2)
         initialState.pages = makePageStates(count: 4)
-        initialState.sliderPreview.draftIndex = 3
-        initialState.sliderPreview.dragging = true
-        initialState.sliderPreview.previewVisible = true
-        initialState.sliderPreview.previewPageIndex = 3
+        initialState.sliderPreview.activeDragIndex = 3
         let store = makeTestStore(initialState: initialState)
 
         await store.send(.sliderPreview(.dragEnded)) {
-            $0.sliderPreview.draftIndex = nil
-            $0.sliderPreview.dragging = false
-            $0.sliderPreview.previewVisible = false
-            $0.sliderPreview.previewPageIndex = nil
-            $0.sliderPreview.previewImageURL = nil
-            $0.sliderPreview.previewLoading = false
+            $0.sliderPreview.activeDragIndex = nil
         }
         await store.receive(.requestJump(3, source: .slider)) {
             $0.scrollRequest = makeScrollRequest(
@@ -2949,7 +3286,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
     func testCachedArchiveMakesSliderPreviewsFromItsPages() async throws {
         configureReaderDefaults()
         let id = "cachedPreviewArchive"
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent(id, conformingTo: .folder)
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock {
@@ -3026,8 +3363,6 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         XCTAssertFalse(state.fromStart)
         XCTAssertNil(state.scrollRequest)
         XCTAssertNil(state.lastAutoPageIndex)
-        XCTAssertEqual(state.errorMessage, "")
-        XCTAssertEqual(state.successMessage, "")
         XCTAssertEqual(state.sliderPreview, ReaderSliderPreviewFeature.State())
         XCTAssertNil(state.spreadAnchorPageIndex)
         XCTAssertFalse(state.collectionScrolling)
@@ -3053,7 +3388,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             autoPageInterval: 1
         )
         state.pages = makePageStates(count: 2, archiveId: "one")
-        state.pages[0].imageLoaded = true
+        state.pages[0].loadState = .loaded()
         let store = makeTestStore(initialState: state) {
             $0.continuousClock = clock
             $0.appDatabase = database
@@ -3106,19 +3441,16 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.editChapterTapped(originalChapter.page))
         await store.receive(.chapter(.editingRequested(target: target, title: originalChapter.name))) {
-            $0.chapter.editingTarget = target
-            $0.chapter.title = "Original"
+            $0.chapter.mutation = .editing(target: target, title: "Original")
         }
         await store.send(.chapter(.titleChanged("  Updated\n"))) {
-            $0.chapter.title = "  Updated\n"
+            $0.chapter.mutation = .editing(target: target, title: "  Updated\n")
         }
         await store.send(.chapter(.confirmMutation)) {
-            $0.chapter.editingTarget = nil
-            $0.chapter.title = ""
-            $0.chapter.requestInFlight = true
+            $0.chapter.mutation = .submitting
         }
         await store.receive(.chapter(.saved(target: target, title: "Updated"))) {
-            $0.chapter.requestInFlight = false
+            $0.chapter.mutation = .idle
         }
         await store.receive(.chapter(.delegate(.saved(target: target, title: "Updated")))) {
             $0.allArchives[id: tankId]?.withLock { $0.toc = updatedChapters }
@@ -3156,16 +3488,13 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
 
         await store.send(.editChapterTapped(onlyChapter.page))
         await store.receive(.chapter(.editingRequested(target: target, title: onlyChapter.name))) {
-            $0.chapter.editingTarget = target
-            $0.chapter.title = "Only"
+            $0.chapter.mutation = .editing(target: target, title: "Only")
         }
         await store.send(.chapter(.confirmDeletion)) {
-            $0.chapter.editingTarget = nil
-            $0.chapter.title = ""
-            $0.chapter.requestInFlight = true
+            $0.chapter.mutation = .submitting
         }
         await store.receive(.chapter(.deleted(target: target))) {
-            $0.chapter.requestInFlight = false
+            $0.chapter.mutation = .idle
         }
         await store.receive(.chapter(.delegate(.deleted(target: target))))
         XCTAssertNil(store.state.allArchives[id: "archive"]?.wrappedValue.toc)
@@ -3183,7 +3512,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             allArchives: [makeArchive(id: "archive", toc: [chapter])]
         )
         var page = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1, cached: true)
-        page.imageLoaded = true
+        page.loadState = .loaded()
         page.stamps = [stamp]
         state.pages = [page]
         let store = makeTestStore(initialState: state)
@@ -3229,8 +3558,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await store.send(.editChapterTapped(3))
         await store.send(.editChapterTapped(1))
         await store.receive(.chapter(.editingRequested(target: manualTarget, title: "Manual"))) {
-            $0.chapter.editingTarget = manualTarget
-            $0.chapter.title = "Manual"
+            $0.chapter.mutation = .editing(target: manualTarget, title: "Manual")
         }
     }
 
@@ -3241,10 +3569,9 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         let emptyIdStamp = ArchiveStamp(id: "", position: "10,10", content: "Empty")
         let unknownStamp = ArchiveStamp(id: "missing", position: "20,20", content: "Missing")
         var state = makeState()
-        var unloadedPage = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1)
-        unloadedPage.imageLoaded = false
+        let unloadedPage = PageFeature.State(archiveId: "archive", pageId: "1", pageNumber: 1)
         var loadedPage = PageFeature.State(archiveId: "archive", pageId: "2", pageNumber: 2)
-        loadedPage.imageLoaded = true
+        loadedPage.loadState = .loaded()
         loadedPage.stamps = [existingStamp]
         state.pages = [unloadedPage, loadedPage]
         let store = makeTestStore(initialState: state)
@@ -3256,22 +3583,26 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         let target = StampEditingTarget(stampId: "stamp", sourceArchiveId: "archive", sourcePageNumber: 2)
         await store.send(.editStampRequested(pageId: loadedPage.id, stamp: existingStamp))
         await store.receive(.stamp(.editingRequested(target: target, content: "Saved"))) {
-            $0.stamp.editingTarget = target
-            $0.stamp.editText = "Saved"
+            $0.stamp.mutation = .editing(target: target, text: "Saved")
         }
     }
 
     @MainActor
     func testChildFeatureErrorsPropagateToReaderErrorMessage() async {
         configureReaderDefaults()
-        let store = makeTestStore(initialState: makeState())
+        let recorder = NotificationBannerRecorder()
+        var initialState = makeState()
+        initialState.controlUiHidden = true
+        let store = makeTestStore(initialState: initialState) {
+            $0.notificationBanner = recorder.client
+        }
 
         await store.send(.chapter(.delegate(.errorOccurred("chapter error")))) {
-            $0.errorMessage = "chapter error"
+            $0.controlUiHidden = false
         }
-        await store.send(.stamp(.delegate(.errorOccurred("stamp error")))) {
-            $0.errorMessage = "stamp error"
-        }
+        await store.send(.stamp(.delegate(.errorOccurred("stamp error"))))
+        await store.finish()
+        XCTAssertEqual(recorder.errorMessages, ["chapter error", "stamp error"])
     }
 
     @MainActor
@@ -3409,7 +3740,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         let marker = await waitForStampMarker(in: controller.collectionView, comment: "Comment")
         XCTAssertNotNil(marker)
         XCTAssertEqual(requestedPages.withLock { $0 }, [2])
-        XCTAssertTrue(store.stamp.loaded)
+        XCTAssertEqual(store.stamp.loadState, .loaded)
         XCTAssertTrue(store.pages[0].stamps.isEmpty)
         XCTAssertEqual(store.pages[1].stamps.count, 1)
         XCTAssertTrue(store.pages[2].stamps.isEmpty)
@@ -3443,7 +3774,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         await store.receive(.stamp(.stampsLoadFinished(succeeded: true)))
         await finishSliderPreviewPrefetch(store)
 
-        XCTAssertTrue(store.state.stamp.loaded)
+        XCTAssertEqual(store.state.stamp.loadState, .loaded)
         XCTAssertEqual(store.state.pages.map(\.stamps), [[], [stampOne], [stampTwo], []])
     }
 
@@ -3462,11 +3793,11 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
             $0.$showStamps.withLock { $0 = true }
         }
         await store.receive(.stamp(.loadStamps(["archive"]))) {
-            $0.stamp.loading = true
+            $0.stamp.loadState = .loading
         }
         await store.receive(.stamp(.supportResolved(false))) {
             $0.stamp.supported = false
-            $0.stamp.loading = false
+            $0.stamp.loadState = .idle
         }
         XCTAssertFalse(store.state.canUseStamps)
         XCTAssertFalse(store.state.shouldShowStamps)
@@ -3490,7 +3821,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         XCTAssertEqual(splitState.pages.count, 2)
         XCTAssertTrue(splitState.pages.allSatisfy { $0.stamps == [stamp] })
 
-        let cacheFolder = LANraragiService.cachePath!.appendingPathComponent("cached-stamp-id")
+        let cacheFolder = PageStorage.cachePath!.appendingPathComponent("cached-stamp-id")
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: cacheFolder) }
         FileManager.default.createFile(atPath: cacheFolder.appendingPathComponent("1.jpg").path, contents: Data())
@@ -3501,8 +3832,7 @@ final class ArchiveReaderFeatureTests: LANreaderTestCase {
         store.exhaustivity = .off(showSkippedAssertions: false)
         await store.send(.loadCached)
         await finishSliderPreviewPrefetch(store)
-        XCTAssertFalse(store.state.stamp.loading)
-        XCTAssertFalse(store.state.stamp.loaded)
+        XCTAssertEqual(store.state.stamp.loadState, .idle)
         XCTAssertFalse(store.state.canUseStamps)
     }
 }
@@ -3563,12 +3893,33 @@ private func makeInitialRestoreReader(
 }
 
 @MainActor
+private func assertPageSettled(
+    _ store: StoreOf<ArchiveReaderFeature>,
+    pageId: PageFeature.State.ID,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) {
+    switch store.pages[id: pageId]?.loadState {
+    case .loaded(_, awaitingSiblingReload: false), .failed:
+        break
+    default:
+        XCTFail("Expected page \(pageId) to settle, got \(String(describing: store.pages[id: pageId]?.loadState))",
+                file: file, line: line)
+    }
+}
+
+@MainActor
 private func waitForPageToLoad(
     _ store: StoreOf<ArchiveReaderFeature>,
     pageId: PageFeature.State.ID
 ) async {
-    for _ in 0..<500 where store.pages[id: pageId]?.imageLoaded != true {
-        try? await Task<Never, Never>.sleep(for: .milliseconds(10))
+    for _ in 0..<500 {
+        switch store.pages[id: pageId]?.loadState {
+        case .loaded(_, awaitingSiblingReload: false), .failed:
+            return
+        default:
+            try? await Task<Never, Never>.sleep(for: .milliseconds(10))
+        }
     }
 }
 
@@ -3576,7 +3927,7 @@ private func waitForPageToLoad(
 private func waitForStampsToLoad(
     _ store: StoreOf<ArchiveReaderFeature>
 ) async {
-    for _ in 0..<500 where !store.stamp.loaded {
+    for _ in 0..<500 where store.stamp.loadState != .loaded {
         try? await Task<Never, Never>.sleep(for: .milliseconds(10))
     }
 }
@@ -4193,16 +4544,16 @@ private func loadedPageState(
     archiveId: String,
     pageId: String,
     pageNumber: Int,
-    pageMode: PageMode
+    pageMode: PageMode,
+    storedImageURL: URL? = nil
 ) -> PageFeature.State {
-    var state = PageFeature.State(
+    PageFeature.State(
         archiveId: archiveId,
         pageId: pageId,
         pageNumber: pageNumber,
-        pageMode: pageMode
+        pageMode: pageMode,
+        loadState: .loaded(storedImageURL)
     )
-    state.imageLoaded = true
-    return state
 }
 
 private func stubArchiveStampedPages(archiveId: String, pages: [String]) {
@@ -4404,14 +4755,7 @@ private func makeDirtyReaderState() -> ArchiveReaderFeature.State {
     state.fromStart = true
     state.scrollRequest = ScrollRequest(targetPageIndex: 2, source: .slider, animated: false)
     state.lastAutoPageIndex = 1
-    state.errorMessage = "error"
-    state.successMessage = "success"
-    state.sliderPreview.draftIndex = 1
-    state.sliderPreview.dragging = true
-    state.sliderPreview.previewVisible = true
-    state.sliderPreview.previewPageIndex = 1
-    state.sliderPreview.previewImageURL = URL(fileURLWithPath: "/tmp/preview.jpg")
-    state.sliderPreview.previewLoading = true
+    state.sliderPreview.activeDragIndex = 1
     state.sliderPreview.thumbnailJobsById = [42: "archive"]
     state.sliderPreview.readyThumbnailPages = Set([1, 2])
     state.sliderPreview.previewStatus = [1: .stored, 2: .fetching]
@@ -4424,30 +4768,26 @@ private func makeDirtyReaderState() -> ArchiveReaderFeature.State {
     let target = ChapterMutationTarget(
         readerArchiveId: "one", readerPageNumber: 3, sourceArchiveId: "one", sourcePageNumber: 3
     )
-    state.stamp.creationTarget = StampCreationTarget(
-        sourceArchiveId: "one", sourcePageNumber: 3,
-        position: ArchiveStampPosition(horizontalPercentage: 10, verticalPercentage: 20)
+    state.stamp.loadState = .loading
+    state.stamp.mutation = .creating(
+        target: StampCreationTarget(
+            sourceArchiveId: "one",
+            sourcePageNumber: 3,
+            position: ArchiveStampPosition(horizontalPercentage: 10, verticalPercentage: 20)
+        ),
+        text: "draft"
     )
-    state.stamp.comment = "draft"
-    state.stamp.editingTarget = StampEditingTarget(stampId: "stamp", sourceArchiveId: "one", sourcePageNumber: 3)
-    state.stamp.editText = "edit"
-    state.stamp.requestInFlight = true
-    state.stamp.loading = true
-    state.stamp.loaded = true
-    state.chapter.creationTarget = target
-    state.chapter.editingTarget = target
-    state.chapter.title = "Chapter"
-    state.chapter.requestInFlight = true
+    state.chapter.mutation = .creating(target: target, title: "Chapter")
     return state
 }
 
-/// Pages that already show an image, for UIKit tests: a page still in `.loading` downloads its image
+/// Pages that already show an image, for UIKit tests: a page still in `.idle` downloads its image
 /// as soon as its cell is displayed.
 private func makeDisplayedPageStates(count: Int) -> IdentifiedArrayOf<PageFeature.State> {
     var pages = makePageStates(count: count)
     for id in pages.ids {
         pages[id: id]?.pageMode = .normal
-        pages[id: id]?.imageLoaded = true
+        pages[id: id]?.loadState = .loaded()
     }
     return pages
 }
@@ -4466,9 +4806,9 @@ private func makeStampSiblingPages(
             pageNumber: pageNumber,
             sourceArchiveId: source?.id,
             sourcePageNumber: source?.page,
-            pageMode: mode
+            pageMode: mode,
+            loadState: .loaded()
         )
-        page.imageLoaded = true
         if !initialStamps.isEmpty {
             page.stamps = initialStamps
         }
@@ -4512,44 +4852,52 @@ private func makePageStates(
 }
 
 private struct LoadedSplitPageFixture {
-    let state: ArchiveReaderFeature.State
+    var state: ArchiveReaderFeature.State
     let leadingId: PageFeature.State.ID
     let trailingId: PageFeature.State.ID
 }
 
 /// Mirrors a split page after resolution: the original item keeps its normal identity and shows
-/// the leading half, and the inserted sibling shows the trailing half and is the current page.
+/// the resolved half, and the inserted sibling shows the opposite half.
 @MainActor
 private func makeLoadedSplitPageFixture(
     archiveId: String,
-    priorityLeft: Bool
+    priorityLeft: Bool,
+    backwardEntered: Bool = false
 ) -> LoadedSplitPageFixture {
     var state = makeState(archiveId: archiveId, progress: 1)
     state.$splitImage = SharedReader(value: true)
     state.$piorityLeft = SharedReader(value: priorityLeft)
-    var leading = loadedPageState(archiveId: archiveId, pageId: "1", pageNumber: 1, pageMode: .normal)
-    leading.pageMode = PageMode.preferredSplitMode(priorityLeft: priorityLeft)
+    let leadingMode = PageMode.preferredSplitMode(priorityLeft: priorityLeft)
+    let trailingMode = PageMode.trailingSplitMode(priorityLeft: priorityLeft)
+    var leading: PageFeature.State
+    var trailing: PageFeature.State
+    if backwardEntered {
+        leading = loadedPageState(archiveId: archiveId, pageId: "1", pageNumber: 1, pageMode: leadingMode)
+        trailing = loadedPageState(archiveId: archiveId, pageId: "1", pageNumber: 1, pageMode: .normal)
+        trailing.pageMode = trailingMode
+    } else {
+        leading = loadedPageState(archiveId: archiveId, pageId: "1", pageNumber: 1, pageMode: .normal)
+        leading.pageMode = leadingMode
+        trailing = loadedPageState(archiveId: archiveId, pageId: "1", pageNumber: 1, pageMode: trailingMode)
+    }
     leading.$splitImage = SharedReader(value: true)
-    let trailing = loadedPageState(
-        archiveId: archiveId,
-        pageId: "1",
-        pageNumber: 1,
-        pageMode: PageMode.trailingSplitMode(priorityLeft: priorityLeft)
-    )
     trailing.$splitImage = SharedReader(value: true)
     state.pages = IdentifiedArray(uniqueElements: [leading, trailing])
     state.currentPageIndex = 1
     return LoadedSplitPageFixture(state: state, leadingId: leading.id, trailingId: trailing.id)
 }
 
-private func stubReaderPage(path: String, data: Data) {
-    stub(condition: isHost("localhost") && isPath(path) && isMethodGET()) { _ in
+@discardableResult
+private func stubReaderPage(path: String, data: Data) -> HTTPStubsDescriptor {
+    stub(condition: isHost("localhost") && isPath(path) && isMethodGET()) { @Sendable _ in
         HTTPStubsResponse(data: data, statusCode: 200, headers: ["Content-Type": "image/png"])
     }
 }
 
-private func stubReaderPageFailure(path: String) {
-    stub(condition: isHost("localhost") && isPath(path) && isMethodGET()) { _ in
+@discardableResult
+private func stubReaderPageFailure(path: String) -> HTTPStubsDescriptor {
+    stub(condition: isHost("localhost") && isPath(path) && isMethodGET()) { @Sendable _ in
         HTTPStubsResponse(data: Data(), statusCode: 500, headers: nil)
     }
 }
@@ -4588,27 +4936,84 @@ private func makeSplitPageStates(
                 archiveId: archiveId,
                 pageId: "1",
                 pageNumber: 1,
-                pageMode: .normal
+                pageMode: .normal,
+                loadState: .loaded()
             ),
             PageFeature.State(
                 archiveId: archiveId,
                 pageId: "2",
                 pageNumber: 2,
-                pageMode: .left
+                pageMode: .left,
+                loadState: .loaded()
             ),
             PageFeature.State(
                 archiveId: archiveId,
                 pageId: "2",
                 pageNumber: 2,
-                pageMode: .right
+                pageMode: .right,
+                loadState: .loaded()
             ),
             PageFeature.State(
                 archiveId: archiveId,
                 pageId: "3",
                 pageNumber: 3,
-                pageMode: .normal
+                pageMode: .normal,
+                loadState: .loaded()
             )
         ]
+    )
+}
+
+private struct ThumbnailRefreshAppFixture {
+    let state: AppFeature.State
+    let readerID: StackElementID
+    let cacheID: StackElementID
+    let categoryID: StackElementID
+    let searchID: StackElementID
+}
+
+@MainActor
+private func makeThumbnailRefreshAppState(
+    targetId: String,
+    otherId: String
+) -> ThumbnailRefreshAppFixture {
+    let target = Shared(value: makeArchive(id: targetId))
+    let other = Shared(value: makeArchive(id: otherId))
+    let grids: IdentifiedArrayOf<GridFeature.State> = [
+        GridFeature.State(archive: target),
+        GridFeature.State(archive: other)
+    ]
+
+    var state = AppFeature.State()
+    state.destination = nil
+    state.library.archiveList.archives = grids
+    state.library.archiveList.archivesToDisplay = grids
+    state.search.root.archiveList.archives = grids
+    state.search.root.archiveList.archivesToDisplay = grids
+
+    var categoryList = ArchiveListFeature.State(
+        filter: SearchFilter(category: "c1", filter: nil), loadOnAppear: false, currentTab: .category
+    )
+    categoryList.archives = grids
+    categoryList.archivesToDisplay = grids
+    state.category.path.append(.categoryArchives(
+        CategoryArchiveListFeature.State(id: "c1", name: "C", archiveList: categoryList)
+    ))
+    let categoryID = state.category.path.ids.last!
+
+    var searchState = SearchFeature.State(keyword: "k")
+    searchState.archiveList.archives = grids
+    searchState.archiveList.archivesToDisplay = grids
+    state.search.path.append(.search(searchState))
+    let searchID = state.search.path.ids.last!
+
+    state.library.path.append(.cache(CacheFeature.State(archives: grids)))
+    let cacheID = state.library.path.ids.last!
+    state.library.path.append(.reader(ArchiveReaderFeature.State(currentArchiveId: targetId, allArchives: [target])))
+    let readerID = state.library.path.ids.last!
+
+    return ThumbnailRefreshAppFixture(
+        state: state, readerID: readerID, cacheID: cacheID, categoryID: categoryID, searchID: searchID
     )
 }
 // swiftlint:enable type_body_length file_length

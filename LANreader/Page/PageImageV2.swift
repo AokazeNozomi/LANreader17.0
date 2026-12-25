@@ -1,7 +1,13 @@
 import ComposableArchitecture
-import Alamofire
 import SwiftUI
 import Logging
+
+public enum PageLoadState: Equatable, Sendable {
+    case idle
+    case loading(progress: Double = 0, translationStatus: String = "")
+    case loaded(URL? = nil, awaitingSiblingReload: Bool = false)
+    case failed(String)
+}
 
 @Reducer public struct PageFeature: Sendable {
     private let logger = Logger(label: "PageFeature")
@@ -16,18 +22,13 @@ import Logging
         let sourcePageNumber: Int
         let suffix: String
         let pageNumber: Int
-        var loading: Bool = false
-        var progress: Double = 0
-        var errorMessage = ""
+        var loadState: PageLoadState
         var pageMode: PageMode
         var pendingSplitMode: PageMode?
         let cached: Bool
-        var imageLoaded = false
-        var translationStatus = ""
         var stamps: [ArchiveStamp] = []
         /// Aspect ratio (height / width) of the source image, measured from the image header.
         var imageAspectRatio: Double?
-        var storedImageURL: URL?
 
         public var id: String {
             "\(pageId)-\(suffix)"
@@ -50,7 +51,8 @@ import Logging
             pageNumber: Int,
             sourceArchiveId: String? = nil,
             sourcePageNumber: Int? = nil,
-            pageMode: PageMode = .loading,
+            pageMode: PageMode = .normal,
+            loadState: PageLoadState = .idle,
             cached: Bool = false
         ) {
             self.pageId = pageId
@@ -58,12 +60,13 @@ import Logging
             self.sourcePageNumber = sourcePageNumber ?? pageNumber
             self.pageNumber = pageNumber
             self.pageMode = pageMode
+            self.loadState = loadState
             self.suffix = pageMode.identitySuffix
             self.cached = cached
             let imagePath = if cached {
-                LANraragiService.cachePath
+                PageStorage.cachePath
             } else {
-                LANraragiService.downloadPath
+                PageStorage.downloadPath
             }
             self.folder = imagePath?.appendingPathComponent(archiveId, conformingTo: .folder)
         }
@@ -71,8 +74,6 @@ import Logging
 
     public enum Action: Equatable {
         case load(Bool)
-        case subscribeToProgress(DownloadRequest)
-        case cancelSubscribeImageProgress
         case setProgress(Double)
         case setStoredImage(shouldDisplayAsSplitPages: Bool)
         case storedImageResolved(shouldDisplayAsSplitPages: Bool)
@@ -83,59 +84,41 @@ import Logging
     @Dependency(\.lanraragiService) var service
     @Dependency(\.imageService) var imageService
     @Dependency(\.translatorService) var translatorService
+    @Dependency(\.defaultAppStorage) var appStorage
 
     public enum CancelId: Sendable {
         case imageLoad
-        case imageProgress
     }
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
             switch action {
-            case let .subscribeToProgress(progress):
-                return .run(priority: .utility) { send in
-                    var step: Double = 0.0
-                    for await progress in progress.downloadProgress() {
-                        let percentage = progress.fractionCompleted
-                        if percentage > step {
-                            await send(.setProgress(percentage))
-                            step =  percentage + 0.1
-                        }
+            case let .load(force):
+                if !force {
+                    switch state.loadState {
+                    case .loading:
+                        return .none
+                    case let .loaded(url, _):
+                        state.loadState = .loaded(url, awaitingSiblingReload: false)
+                        return .none
+                    case .idle, .failed:
+                        break
                     }
                 }
-                .cancellable(id: CancelId.imageProgress)
-            case .cancelSubscribeImageProgress:
-                return .cancel(id: CancelId.imageProgress)
-            case let .load(force):
-                guard !state.loading || force else {
-                    return .none
-                }
-                if !force, state.pageMode != .loading {
-                    state.loading = false
-                    state.imageLoaded = true
-                    return .none
-                }
 
-                state.loading = true
-                state.errorMessage = ""
-                state.imageLoaded = false
+                state.loadState = .loading()
 
                 if force {
-                    if state.pageMode.isSplitMode {
-                        state.pendingSplitMode = state.pageMode
-                    }
-                    state.pageMode = .loading
                     state.imageAspectRatio = nil
-                    state.storedImageURL = nil
                 } else if let normalPath = imageService.storedImagePath(
                     folderUrl: state.folder,
                     pageNumber: String(state.pageNumber)
                 ) {
-                    state.storedImageURL = normalPath
                     let shouldDisplayAsSplitPages = state.splitImage
                         && imageService.shouldSplitWideImage(imageUrl: normalPath)
                     state.imageAspectRatio = imageService.imageAspectRatio(imageUrl: normalPath)
                     return applyStoredImage(
+                        storedURL: normalPath,
                         shouldDisplayAsSplitPages: shouldDisplayAsSplitPages,
                         state: &state
                     )
@@ -144,23 +127,40 @@ import Logging
                 if state.cached {
                     return .send(.setError(String(localized: "archive.cache.page.load.failed")))
                 }
+                let translationSettings = state.translationEnabled
+                    ? TranslationSettings.load(from: appStorage)
+                    : nil
                 return .run { [state] send in
-                    await send(.cancelSubscribeImageProgress)
-
                     do {
-                        let task = await service.fetchArchivePage(page: state.pageId)
-                        await send(.subscribeToProgress(task))
-                        let imageUrl = try await task
-                            .serializingDownloadedFileURL()
-                            .value
-                        await send(.cancelSubscribeImageProgress)
+                        var step = 0.0
+                        var downloadedURL: URL?
+                        let downloadStream = await service.fetchArchivePage(page: state.pageId)
+                        for try await event in downloadStream {
+                            switch event {
+                            case let .progress(percentage):
+                                if percentage > step {
+                                    await send(.setProgress(percentage))
+                                    step = percentage + 0.1
+                                }
+                            case let .completed(fileURL):
+                                downloadedURL = fileURL
+                            }
+                        }
+                        try Task.checkCancellation()
+                        guard let imageUrl = downloadedURL else {
+                            await send(.setError(String(localized: "archive.page.store.failed")))
+                            return
+                        }
 
                         let animated = imageService.isAnimatedImage(imageUrl: imageUrl)
                         var translated: Data?
-                        if state.translationEnabled && !animated {
+                        if let translationSettings, !animated {
                             await send(.setProgress(2.0))
 
-                            guard let request = await translatorService.translatePage(original: imageUrl) else {
+                            guard let statusStream = await translatorService.translatePage(
+                                original: imageUrl,
+                                settings: translationSettings
+                            ) else {
                                 await send(
                                     .setError(
                                         String(localized: "archive.page.translate.request.failed")
@@ -169,8 +169,6 @@ import Logging
                                 return
                             }
 
-                            let handler = TranslationStreamHandler()
-                            let statusStream = await handler.processStreamResponse(request)
                             var lastCode = ""
                             for try await status in statusStream {
                                 switch status {
@@ -179,7 +177,7 @@ import Logging
                                         let translationString = String(
                                             localized: "archive.page.translate.progress"
                                         )
-                                        let progressString = handler.handleProgressCode(code: code)
+                                        let progressString = TranslationStatus.localizedProgress(code: code)
                                         lastCode = code
                                         await send(
                                             .setTranslationStatus("\(translationString) \(progressString)")
@@ -199,6 +197,7 @@ import Logging
                                     translated = data
                                 }
                             }
+                            try Task.checkCancellation()
                         }
 
                         guard let storedURL = imageService.storePageImage(
@@ -217,16 +216,16 @@ import Logging
                             )
                         )
                     } catch is CancellationError {
-                        await send(.cancelSubscribeImageProgress)
                     } catch {
                         logger.error("failed to load image. \(error)")
-                        await send(.cancelSubscribeImageProgress)
                         await send(.setError(error.localizedDescription))
                     }
                 }
                 .cancellable(id: CancelId.imageLoad, cancelInFlight: true)
-            case let .setProgress(progres):
-                state.progress = progres
+            case let .setProgress(progress):
+                if case let .loading(_, translationStatus) = state.loadState {
+                    state.loadState = .loading(progress: progress, translationStatus: translationStatus)
+                }
                 return .none
             case let .setStoredImage(shouldDisplayAsSplitPages):
                 return applyStoredImage(
@@ -234,36 +233,32 @@ import Logging
                     state: &state
                 )
             case let .setError(message):
-                state.loading = false
-                state.imageLoaded = true
-                state.errorMessage = message
+                state.loadState = .failed(message)
                 state.pendingSplitMode = nil
-                state.storedImageURL = nil
                 return .none
             case .storedImageResolved:
                 return .none
             case let .setTranslationStatus(status):
-                state.translationStatus = status
+                if case let .loading(progress, _) = state.loadState {
+                    state.loadState = .loading(progress: progress, translationStatus: status)
+                }
                 return .none
             }
         }
     }
 
     private func applyStoredImage(
+        storedURL: URL? = nil,
         shouldDisplayAsSplitPages: Bool,
         state: inout State
     ) -> Effect<Action> {
-        state.progress = 0
-        state.loading = false
-        state.imageLoaded = true
-        if state.storedImageURL == nil {
-            state.storedImageURL = imageService.storedImagePath(
-                folderUrl: state.folder,
-                pageNumber: String(state.pageNumber)
-            )
-        }
-        if state.imageAspectRatio == nil, let storedImageURL = state.storedImageURL {
-            state.imageAspectRatio = imageService.imageAspectRatio(imageUrl: storedImageURL)
+        let resolvedURL = storedURL ?? imageService.storedImagePath(
+            folderUrl: state.folder,
+            pageNumber: String(state.pageNumber)
+        )
+        state.loadState = .loaded(resolvedURL)
+        if state.imageAspectRatio == nil, let resolvedURL {
+            state.imageAspectRatio = imageService.imageAspectRatio(imageUrl: resolvedURL)
         }
 
         if shouldDisplayAsSplitPages {
@@ -277,7 +272,6 @@ import Logging
 }
 
 public enum PageMode: String, Sendable {
-    case loading
     case left
     case right
     case normal
@@ -285,12 +279,7 @@ public enum PageMode: String, Sendable {
 
 extension PageMode {
     var identitySuffix: String {
-        switch self {
-        case .loading:
-            PageMode.normal.rawValue
-        case .left, .right, .normal:
-            rawValue
-        }
+        rawValue
     }
 
     var isSplitMode: Bool {
@@ -303,7 +292,7 @@ extension PageMode {
             return .right
         case .right:
             return .left
-        case .loading, .normal:
+        case .normal:
             return nil
         }
     }

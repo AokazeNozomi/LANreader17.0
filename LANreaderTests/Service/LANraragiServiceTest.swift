@@ -2,7 +2,7 @@
 // Created on 7/10/20.
 //
 
-import Alamofire
+import ComposableArchitecture
 import XCTest
 import os
 import OHHTTPStubs
@@ -42,7 +42,7 @@ class LANraragiServiceTest: LANreaderTestCase {
                     statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.verifyClient(url: url, apiKey: "newKey")
+        let actual = try await service.verifyClient(connection: ServerConnection(url: url, apiKey: "newKey"))
         XCTAssertEqual(actual.archivesPerPage, 100)
         XCTAssertEqual(actual.debugMode, false)
         XCTAssertEqual(actual.hasPassword, true)
@@ -73,7 +73,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.verifyClient(url: url, apiKey: "newKey")
+        let actual = try await service.verifyClient(connection: ServerConnection(url: url, apiKey: "newKey"))
         XCTAssertEqual(actual.archivesPerPage, 50)
         XCTAssertEqual(actual.authenticatedProgress, true)
         XCTAssertEqual(actual.debugMode, false)
@@ -86,8 +86,6 @@ class LANraragiServiceTest: LANreaderTestCase {
 
     func testStartupCheckRefreshesServerProgressPreference() async throws {
         UserDefaults.standard.set(false, forKey: SettingsKey.serverProgress)
-        UserDefaults.standard.set(url, forKey: SettingsKey.lanraragiUrl)
-        UserDefaults.standard.set(apiKey, forKey: SettingsKey.lanraragiApiKey)
 
         let body = Data("""
         {
@@ -113,12 +111,193 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        await service.checkServerVersionAtStartup()
-        XCTAssertTrue(UserDefaults.standard.bool(forKey: SettingsKey.serverProgress))
-
-        UserDefaults.standard.set("", forKey: SettingsKey.lanraragiApiKey)
-        await service.checkServerVersionAtStartup()
+        let localService = LANraragiService()
+        let withKey = await localService.checkServerVersion(
+            connection: ServerConnection(url: url, apiKey: apiKey)
+        )
+        XCTAssertEqual(withKey?.supportsServerProgress, true)
+        let storedCapabilities = await localService.capabilities
+        XCTAssertEqual(storedCapabilities, withKey)
         XCTAssertFalse(UserDefaults.standard.bool(forKey: SettingsKey.serverProgress))
+
+        let withoutKey = await localService.checkServerVersion(
+            connection: ServerConnection(url: url, apiKey: "")
+        )
+        XCTAssertEqual(withoutKey?.supportsServerProgress, false)
+    }
+
+    @MainActor
+    func testAppFeatureStartupCheckRefreshesServerProgressInAppStorage() async {
+        let suite = "AppFeatureStartup-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let localService = LANraragiService()
+
+        let unconfiguredStore = makeAppFeatureStartupStore(defaults: defaults, service: localService)
+        await unconfiguredStore.send(.checkServerVersionAtStartup)
+
+        stubStartupInfo(authenticatedProgress: true)
+        defaults.set(url, forKey: SettingsKey.lanraragiUrl)
+        defaults.set(apiKey, forKey: SettingsKey.lanraragiApiKey)
+        defaults.set(false, forKey: SettingsKey.serverProgress)
+
+        let configuredStore = makeAppFeatureStartupStore(defaults: defaults, service: localService)
+        await configuredStore.send(.checkServerVersionAtStartup)
+        let expectedEnabled = ServerCapabilities(serverVersion: "0.9.80", supportsServerProgress: true)
+        await configuredStore.receive(\.serverCapabilitiesResolved) {
+            $0.$serverProgress.withLock { $0 = true }
+        }
+        let enabledCapabilities = await localService.capabilities
+        XCTAssertEqual(enabledCapabilities, expectedEnabled)
+        XCTAssertTrue(defaults.bool(forKey: SettingsKey.serverProgress))
+
+        defaults.set("", forKey: SettingsKey.lanraragiApiKey)
+        let noKeyStore = makeAppFeatureStartupStore(defaults: defaults, service: localService)
+        await noKeyStore.send(.checkServerVersionAtStartup)
+        let expectedDisabled = ServerCapabilities(serverVersion: "0.9.80", supportsServerProgress: false)
+        await noKeyStore.receive(\.serverCapabilitiesResolved) {
+            $0.$serverProgress.withLock { $0 = false }
+        }
+        let disabledCapabilities = await localService.capabilities
+        XCTAssertEqual(disabledCapabilities, expectedDisabled)
+        XCTAssertFalse(defaults.bool(forKey: SettingsKey.serverProgress))
+    }
+
+    @MainActor
+    private func makeAppFeatureStartupStore(
+        defaults: UserDefaults,
+        service: LANraragiService
+    ) -> TestStoreOf<AppFeature> {
+        let store = withDependencies {
+            $0.defaultAppStorage = defaults
+            $0.lanraragiService = service
+        } operation: {
+            TestStore(initialState: AppFeature.State()) {
+                AppFeature()
+            }
+        }
+        store.timeout = .seconds(5)
+        return store
+    }
+
+    private func stubStartupInfo(authenticatedProgress: Bool) {
+        let body = Data("""
+        {
+          "archives_per_page": 100,
+          "authenticated_progress": \(authenticatedProgress),
+          "debug_mode": false,
+          "has_password": true,
+          "motd": "",
+          "name": "LANraragi",
+          "nofun_mode": false,
+          "server_tracks_progress": false,
+          "version": "0.9.80",
+          "version_name": "Test"
+        }
+        """.utf8)
+        stub(condition: isHost("localhost")
+                && isPath("/api/info")
+                && isMethodGET()) { @Sendable _ in
+            HTTPStubsResponse(
+                data: body,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+        }
+    }
+
+    func testStaleStartupCheckDoesNotOverwriteVerifiedServerConnectionOrCapabilities() async throws {
+        let oldConnection = ServerConnection(url: "https://old.example", apiKey: "oldKey")
+        let newConnection = ServerConnection(url: "https://new.example", apiKey: "newKey")
+        let localService = LANraragiService(connection: oldConnection)
+
+        let started = DispatchSemaphore(value: 0)
+        stubServerInfo(
+            host: "old.example",
+            version: "0.9.60",
+            serverTracksProgress: true,
+            requestDelay: 1.0,
+            started: started
+        )
+        stubServerInfo(host: "new.example", version: "0.9.80", serverTracksProgress: false)
+        stub(condition: isHost("new.example")
+                && isPath("/api/categories")
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer bmV3S2V5")) { @Sendable _ in
+            HTTPStubsResponse(data: Data("[]".utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        let startupTask = Task {
+            await localService.checkServerVersion(connection: oldConnection)
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+
+        _ = try await localService.verifyClient(connection: newConnection)
+
+        let startupResult = await startupTask.value
+        XCTAssertNil(startupResult)
+        let capabilities = await localService.capabilities
+        XCTAssertEqual(capabilities, ServerCapabilities(serverVersion: "0.9.80", supportsServerProgress: false))
+
+        let categories = try await localService.retrieveCategories()
+        XCTAssertTrue(categories.isEmpty)
+    }
+
+    @MainActor
+    func testAppFeatureIgnoresStaleStartupCapabilitiesAfterConnectionChanges() async {
+        let suite = "AppFeatureStale-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set("https://new.example", forKey: SettingsKey.lanraragiUrl)
+        defaults.set("newKey", forKey: SettingsKey.lanraragiApiKey)
+        defaults.set(false, forKey: SettingsKey.serverProgress)
+
+        let store = makeAppFeatureStartupStore(
+            defaults: defaults,
+            service: LANraragiService()
+        )
+        let oldConnection = ServerConnection(url: "https://old.example", apiKey: "oldKey")
+        let staleCapabilities = ServerCapabilities(serverVersion: "0.9.80", supportsServerProgress: true)
+
+        await store.send(.serverCapabilitiesResolved(connection: oldConnection, capabilities: staleCapabilities))
+        XCTAssertFalse(store.state.serverProgress)
+        XCTAssertFalse(defaults.bool(forKey: SettingsKey.serverProgress))
+    }
+
+    private func stubServerInfo(
+        host: String,
+        version: String,
+        serverTracksProgress: Bool,
+        requestDelay: TimeInterval = 0,
+        started: DispatchSemaphore? = nil
+    ) {
+        let body = Data("""
+        {
+          "archives_per_page": 100,
+          "debug_mode": false,
+          "has_password": true,
+          "motd": "",
+          "name": "LANraragi",
+          "nofun_mode": false,
+          "server_tracks_progress": \(serverTracksProgress),
+          "version": "\(version)",
+          "version_name": "Test"
+        }
+        """.utf8)
+        stub(condition: isHost(host) && isPath("/api/info") && isMethodGET()) { @Sendable _ in
+            started?.signal()
+            let response = HTTPStubsResponse(
+                data: body,
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"]
+            )
+            if requestDelay > 0 {
+                return response.requestTime(requestDelay, responseTime: 0)
+            }
+            return response
+        }
     }
 
     func testVerifyingAnotherServerSendsLaterRequestsThereWithItsKey() async throws {
@@ -138,8 +317,10 @@ class LANraragiServiceTest: LANreaderTestCase {
             HTTPStubsResponse(data: Data("[]".utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        _ = try await service.verifyClient(url: "https://other.example", apiKey: "newKey")
-        let categories = try await service.retrieveCategories().value
+        _ = try await service.verifyClient(
+            connection: ServerConnection(url: "https://other.example", apiKey: "newKey")
+        )
+        let categories = try await service.retrieveCategories()
 
         XCTAssertTrue(categories.isEmpty)
         // The service is shared, so point it back at the test server for later tests.
@@ -158,10 +339,16 @@ class LANraragiServiceTest: LANreaderTestCase {
         }
 
         do {
-            _ = try await service.verifyClient(url: "https://other.example", apiKey: "wrongKey")
+            _ = try await service.verifyClient(
+                connection: ServerConnection(url: "https://other.example", apiKey: "wrongKey")
+            )
             XCTFail("Expected an unauthorized server to fail verification")
         } catch {
-            XCTAssertEqual((error as? AFError)?.responseCode, 401)
+            guard case let .httpStatus(statusCode, _) = error as? LANraragiError else {
+                XCTFail("Expected LANraragiError.httpStatus, got \(error)")
+                return
+            }
+            XCTAssertEqual(statusCode, 401)
         }
 
         // A failed verification keeps using the server and key that already work.
@@ -171,26 +358,26 @@ class LANraragiServiceTest: LANreaderTestCase {
                 && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { _ in
             HTTPStubsResponse(data: Data("[]".utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
         }
-        let categories = try await service.retrieveCategories().value
+        let categories = try await service.retrieveCategories()
         XCTAssertTrue(categories.isEmpty)
     }
 
     func testStampSupportStartsWithServerVersionZeroNineEighty() async {
-        await service.updateServerCapabilities(serverVersion: "0.9.79")
+        await service.updateServerCapabilities(ServerCapabilities(serverVersion: "0.9.79"))
         let unsupported = await service.supportsStamps
         XCTAssertEqual(unsupported, false)
 
-        await service.updateServerCapabilities(serverVersion: "0.9.80")
+        await service.updateServerCapabilities(ServerCapabilities(serverVersion: "0.9.80"))
         let supported = await service.supportsStamps
         XCTAssertEqual(supported, true)
     }
 
     func testChapterMutationSupportStartsWithServerVersionZeroNineSeventy() async {
-        await service.updateServerCapabilities(serverVersion: "0.9.69")
+        await service.updateServerCapabilities(ServerCapabilities(serverVersion: "0.9.69"))
         let unsupported = await service.supportsChapterMutations
         XCTAssertEqual(unsupported, false)
 
-        await service.updateServerCapabilities(serverVersion: "0.9.70")
+        await service.updateServerCapabilities(ServerCapabilities(serverVersion: "0.9.70"))
         let supported = await service.supportsChapterMutations
         XCTAssertEqual(supported, true)
     }
@@ -258,7 +445,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.retrieveStamps(id: archiveId, page: 3).value
+        let actual = try await service.retrieveStamps(id: archiveId, page: 3)
 
         XCTAssertEqual(
             actual.result,
@@ -282,7 +469,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.retrieveStampedPages(id: archiveId).value
+        let actual = try await service.retrieveStampedPages(id: archiveId)
         XCTAssertEqual(actual.pages, [1, 3, 5])
     }
 
@@ -296,7 +483,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             HTTPStubsResponse(data: response, statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.retrieveStampedPages(id: archiveId).value
+        let actual = try await service.retrieveStampedPages(id: archiveId)
         XCTAssertTrue(actual.pages.isEmpty)
     }
 
@@ -327,7 +514,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             page: 3,
             content: "Translation note",
             position: "12.5,34.0"
-        ).value
+        )
 
         XCTAssertEqual(
             actual,
@@ -361,7 +548,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             id: archiveId,
             page: 3,
             title: "Chapter & notes"
-        ).value
+        )
 
         XCTAssertEqual(actual.success, 1)
     }
@@ -382,7 +569,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.deleteArchiveChapter(id: archiveId, page: 3).value
+        let actual = try await service.deleteArchiveChapter(id: archiveId, page: 3)
 
         XCTAssertEqual(actual.success, 1)
     }
@@ -409,7 +596,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.updateStamp(id: stampId, content: "Updated note & detail").value
+        let actual = try await service.updateStamp(id: stampId, content: "Updated note & detail")
 
         XCTAssertEqual(actual.success, 1)
     }
@@ -435,7 +622,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.deleteStamp(id: stampId).value
+        let actual = try await service.deleteStamp(id: stampId)
 
         XCTAssertEqual(actual.success, 1)
     }
@@ -544,6 +731,105 @@ class LANraragiServiceTest: LANreaderTestCase {
         XCTAssertEqual(requests.withLock { $0 }, [true, false])
     }
 
+    func testLowDataModeErrorMapsToBlockedByLowDataMode() async throws {
+        try await configureVerifiedClient()
+        stub(condition: isHost("localhost") && isPath("/api/archives/id/thumbnail")) { @Sendable _ in
+            HTTPStubsResponse(error: URLError(
+                .notConnectedToInternet,
+                userInfo: [
+                    NSURLErrorNetworkUnavailableReasonKey: URLError.NetworkUnavailableReason.constrained.rawValue
+                ]
+            ))
+        }
+
+        do {
+            _ = try await service.retrieveGeneratedArchiveThumbnail(
+                id: "id", page: 5, cacheBust: 99, background: true
+            )
+            XCTFail("Expected Low Data Mode error")
+        } catch {
+            XCTAssertEqual(error as? LANraragiError, .blockedByLowDataMode)
+        }
+    }
+
+    func testFetchArchivePageStreamsCompletion() async throws {
+        try await configureVerifiedClient()
+        let expected = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/id/page")
+                && containsQueryParams(["path": "001.jpg"])
+                && isMethodGET()
+                && hasHeaderNamed("Authorization", value: "Bearer YXBpS2V5")) { @Sendable _ in
+            HTTPStubsResponse(data: expected, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
+        }
+
+        let stream = await service.fetchArchivePage(page: "./api/archives/id/page?path=001.jpg")
+        var completedURL: URL?
+        for try await event in stream {
+            if case let .completed(url) = event {
+                completedURL = url
+            }
+        }
+        let downloadedURL = try XCTUnwrap(completedURL)
+        defer { try? FileManager.default.removeItem(at: downloadedURL) }
+        XCTAssertEqual(try Data(contentsOf: downloadedURL), expected)
+    }
+
+    func testFetchArchivePageMapsHTTP404ToLANraragiError() async throws {
+        try await configureVerifiedClient()
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/id/page")
+                && containsQueryParams(["path": "missing.jpg"])) { @Sendable _ in
+            HTTPStubsResponse(data: Data(), statusCode: 404, headers: nil)
+        }
+
+        let stream = await service.fetchArchivePage(page: "./api/archives/id/page?path=missing.jpg")
+        do {
+            for try await _ in stream {}
+            XCTFail("Expected 404 download error")
+        } catch {
+            guard case let .httpStatus(statusCode, _) = error as? LANraragiError else {
+                XCTFail("Expected LANraragiError.httpStatus, got \(error)")
+                return
+            }
+            XCTAssertEqual(statusCode, 404)
+        }
+    }
+
+    func testFetchArchivePageCancellationCancelsDownload() async throws {
+        try await configureVerifiedClient()
+        let started = DispatchSemaphore(value: 0)
+        stub(condition: isHost("localhost")
+                && isPath("/api/archives/id/page")
+                && containsQueryParams(["path": "slow.jpg"])) { @Sendable _ in
+            started.signal()
+            return HTTPStubsResponse(
+                data: Data(repeating: 0xAA, count: 1024),
+                statusCode: 200,
+                headers: ["Content-Type": "image/jpeg"]
+            ).requestTime(5, responseTime: 5)
+        }
+
+        let service = try XCTUnwrap(service)
+        let startTime = ContinuousClock.now
+        let downloadTask = Task {
+            let stream = await service.fetchArchivePage(page: "./api/archives/id/page?path=slow.jpg")
+            for try await _ in stream {}
+            try Task.checkCancellation()
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        downloadTask.cancel()
+
+        do {
+            try await downloadTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(ContinuousClock.now - startTime, .seconds(3))
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
     func testUpdateArchiveThumbnailSendsPageAsQueryParameter() async throws {
         try await configureVerifiedClient()
 
@@ -556,7 +842,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             HTTPStubsResponse(data: Data(body.utf8), statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.updateArchiveThumbnail(id: "id", page: 4).value
+        let actual = try await service.updateArchiveThumbnail(id: "id", page: 4)
         XCTAssertEqual(actual, body)
     }
 
@@ -581,7 +867,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.queuePageThumbnails(id: "id").value
+        let actual = try await service.queuePageThumbnails(id: "id")
         XCTAssertEqual(actual.job, 42)
         XCTAssertNil(actual.message)
         XCTAssertEqual(actual.operation, "generate_page_thumbnails")
@@ -609,7 +895,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.queuePageThumbnails(id: "id").value
+        let actual = try await service.queuePageThumbnails(id: "id")
         XCTAssertNil(actual.job)
         XCTAssertEqual(actual.message, "No job queued, all thumbnails already exist.")
         XCTAssertEqual(actual.operation, "generate_page_thumbnails")
@@ -640,7 +926,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.queueUrlDownload(downloadUrl: downloadUrl).value
+        let actual = try await service.queueUrlDownload(downloadUrl: downloadUrl)
         XCTAssertEqual(actual.job, 86)
         XCTAssertEqual(actual.operation, "download_url")
         XCTAssertEqual(actual.success, 1)
@@ -758,10 +1044,10 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let created = try await service.createTankoubon(name: "New Tank").value
+        let created = try await service.createTankoubon(name: "New Tank")
         let updated = try await service.updateTankoubon(
             id: try XCTUnwrap(created.tankoubonId), archives: archives
-        ).value
+        )
 
         XCTAssertEqual(created.success, 1)
         XCTAssertEqual(updated.success, 1)
@@ -815,7 +1101,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             HTTPStubsResponse(data: imageData, statusCode: 200, headers: ["Content-Type": "image/jpeg"])
         }
 
-        let full = try await service.retrieveFullTankoubon(id: tankId).value
+        let full = try await service.retrieveFullTankoubon(id: tankId)
         let thumbnail = try await service.retrieveTankoubonThumbnail(id: tankId)
 
         XCTAssertEqual(full.result.fullData?.first?.arcid, archiveId)
@@ -851,8 +1137,8 @@ class LANraragiServiceTest: LANreaderTestCase {
             summary: "Summary",
             tags: "artist:test",
             appendTags: false
-        ).value
-        let delete = try await service.deleteTankoubon(id: tankId).value
+        )
+        let delete = try await service.deleteTankoubon(id: tankId)
 
         XCTAssertEqual(update.success, 1)
         XCTAssertEqual(delete.success, 1)
@@ -881,11 +1167,107 @@ class LANraragiServiceTest: LANreaderTestCase {
             return HTTPStubsResponse(data: body, statusCode: 200, headers: nil)
         }
 
-        let thumbnail = try await service.updateTankoubonThumbnail(id: tankId, page: 4).value
-        let progress = try await service.updateTankoubonReadProgress(id: tankId, progress: 5).value
+        let thumbnail = try await service.updateTankoubonThumbnail(id: tankId, page: 4)
+        let progress = try await service.updateTankoubonReadProgress(id: tankId, progress: 5)
 
         XCTAssertEqual(thumbnail.success, 1)
         XCTAssertEqual(progress.page, 5)
+    }
+
+    func testUnifiedItemThumbnailAndMutationRouting() async throws {
+        try await configureVerifiedClient()
+
+        let arcId = "archive_unified_1"
+        let tankId = self.tankId
+        let arcThumb = Data([0x01, 0x02]), tankThumb = Data([0x03, 0x04])
+        let okData = Data("ok".utf8), successData = Data("{ \"success\": 1 }".utf8)
+
+        stub(condition: isHost("localhost") && isPath("/api/archives/\(arcId)/thumbnail") && isMethodGET()) { _ in
+            HTTPStubsResponse(data: arcThumb, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost") && isPath("/api/tankoubons/\(tankId)/thumbnail") && isMethodGET()) { _ in
+            HTTPStubsResponse(data: tankThumb, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost")
+            && isPath("/api/archives/\(arcId)/thumbnail")
+            && containsQueryParams(["page": "2"]) && isMethodPUT()) { _ in
+            HTTPStubsResponse(data: okData, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost")
+            && isPath("/api/tankoubons/\(tankId)/thumbnail")
+            && containsQueryParams(["page": "3"]) && isMethodPUT()) { _ in
+            let body = Data("{ \"operation\": \"ok\", \"success\": 1 }".utf8)
+            return HTTPStubsResponse(data: body, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost") && isPath("/api/archives/\(arcId)/progress/4") && isMethodPUT()) { _ in
+            HTTPStubsResponse(data: okData, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost") && isPath("/api/tankoubons/\(tankId)/progress/6") && isMethodPUT()) { _ in
+            let json: [String: Any] = ["id": tankId, "operation": "ok", "page": 6, "lastreadtime": 1, "success": 1]
+            return HTTPStubsResponse(jsonObject: json, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost") && isPath("/api/archives/\(arcId)") && isMethodDELETE()) { _ in
+            HTTPStubsResponse(data: successData, statusCode: 200, headers: nil)
+        }
+        stub(condition: isHost("localhost") && isPath("/api/tankoubons/\(tankId)") && isMethodDELETE()) { _ in
+            HTTPStubsResponse(data: successData, statusCode: 200, headers: nil)
+        }
+
+        let fetchedArcThumb = try await service.retrieveItemThumbnail(id: arcId)
+        let fetchedTankThumb = try await service.retrieveItemThumbnail(id: tankId)
+        XCTAssertEqual(fetchedArcThumb, arcThumb)
+        XCTAssertEqual(fetchedTankThumb, tankThumb)
+
+        try await service.updateItemThumbnail(id: arcId, page: 2)
+        try await service.updateItemThumbnail(id: tankId, page: 3)
+        try await service.updateItemReadProgress(id: arcId, progress: 4)
+        try await service.updateItemReadProgress(id: tankId, progress: 6)
+
+        let deletedArc = try await service.deleteItem(id: arcId)
+        let deletedTank = try await service.deleteItem(id: tankId)
+        XCTAssertEqual(deletedArc.success, 1)
+        XCTAssertEqual(deletedTank.success, 1)
+    }
+
+    func testUnifiedItemMetadataRouting() async throws {
+        try await configureVerifiedClient()
+
+        let arcId = "archive_unified_2"
+        let tankId = self.tankId
+        stub(condition: isHost("localhost") && isPath("/api/archives/\(arcId)/metadata") && isMethodGET()) { _ in
+            let body = Data("""
+            { "arcid": "\(arcId)", "extension": "zip", "isnew": false, "pagecount": 12,
+              "progress": 2, "tags": "artist:a", "title": "Single" }
+            """.utf8)
+            return HTTPStubsResponse(data: body, statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+        stub(condition: isHost("localhost")
+            && isPath("/api/tankoubons/\(tankId)/full")
+            && containsQueryParams(["page": "-1"])
+            && isMethodGET()) { _ in
+            let body = Data("""
+            {
+              "result": {
+                "id": "\(tankId)", "name": "Tank", "tags": "series:b", "progress": 5,
+                "archives": ["a1", "a2"],
+                "full_data": [
+                  { "arcid": "a1", "extension": "zip", "isnew": false, "pagecount": 10, "progress": 0, "title": "P1" },
+                  { "arcid": "a2", "extension": "cbz", "isnew": false, "pagecount": 15, "progress": 0, "title": "P2" }
+                ]
+              },
+              "total": 2, "filtered": 2
+            }
+            """.utf8)
+            return HTTPStubsResponse(data: body, statusCode: 200, headers: ["Content-Type": "application/json"])
+        }
+
+        let arcMeta = try await service.retrieveItemMetadata(id: arcId)
+        let tankMeta = try await service.retrieveItemMetadata(id: tankId)
+        XCTAssertEqual(arcMeta.name, "Single")
+        XCTAssertEqual(arcMeta.pagecount, 12)
+        XCTAssertEqual(tankMeta.name, "Tank")
+        XCTAssertEqual(tankMeta.pagecount, 25)
+        XCTAssertEqual(tankMeta.progress, 5)
     }
 
     func testRetrieveCategories() async throws {
@@ -900,7 +1282,7 @@ class LANraragiServiceTest: LANreaderTestCase {
                     statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.retrieveCategories().value
+        let actual = try await service.retrieveCategories()
         XCTAssertNotNil(actual)
         XCTAssertEqual(actual.count, 2)
         XCTAssertEqual(actual[0].archives.count, 5)
@@ -930,7 +1312,7 @@ class LANraragiServiceTest: LANreaderTestCase {
                     headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.extractArchive(id: "1").value
+        let actual = try await service.extractArchive(id: "1")
         XCTAssertNotNil(actual)
         XCTAssertEqual(actual.pages.count, 1)
         XCTAssertEqual(actual.pages[0], "./api/archives/abc123/page?path=def456/001.jpg")
@@ -948,7 +1330,7 @@ class LANraragiServiceTest: LANreaderTestCase {
                     headers: ["Content-Type": "application/json"])
         }
 
-        let actual = try await service.extractArchive(id: "1").value
+        let actual = try await service.extractArchive(id: "1")
         XCTAssertEqual(actual.pages, ["./api/archives/abc123/page?path=def456/001.jpg"])
     }
 
@@ -968,7 +1350,7 @@ class LANraragiServiceTest: LANreaderTestCase {
         let metadata = ArchiveItem(id: "id", name: "name", extension: "zip",
                                    tags: "tags", isNew: true,
                                    progress: 0, pagecount: 10, dateAdded: 1234)
-        let actual = try await service.updateArchive(archive: metadata).value
+        let actual = try await service.updateArchive(archive: metadata)
         let expected = try FileUtils.readJsonFile(filename: "SetArchiveMetadataResponse")
         XCTAssertEqual(actual, expected)
     }
@@ -989,7 +1371,7 @@ class LANraragiServiceTest: LANreaderTestCase {
         let metadata = ArchiveItem(id: "id", name: "name", extension: "zip",
                                    tags: "tags", isNew: true,
                                    progress: 0, pagecount: 10, dateAdded: 1234)
-        let actual = try? await service.updateArchive(archive: metadata).value
+        let actual = try? await service.updateArchive(archive: metadata)
         XCTAssertNil(actual)
     }
 
@@ -1018,7 +1400,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.databaseStats().value
+        let actual = try await service.databaseStats()
         XCTAssertEqual(actual.count, 1)
         XCTAssertEqual(actual[0].namespace, "")
         XCTAssertEqual(actual[0].text, "artbook")
@@ -1050,9 +1432,59 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.databaseStats().value
+        let actual = try await service.databaseStats()
         XCTAssertEqual(actual.count, 1)
         XCTAssertEqual(actual[0].namespace, "source")
+    }
+
+    func testArchiveExtractionExpandsTankoubonAndOffsetsChapters() async throws {
+        let tankJson = """
+        {
+          "result": {
+            "id": "TANK_1",
+            "name": "Omnibus",
+            "tags": "artist:test",
+            "archives": ["A1", "A2"],
+            "full_data": [
+              {
+                "arcid": "A1", "extension": "zip", "isnew": false, "tags": "page:one",
+                "title": "Part 1", "pagecount": 2, "progress": 0,
+                "toc": [{"name": "Intro", "page": 1}, {"name": "Invalid", "page": 99}]
+              },
+              {
+                "arcid": "A2", "extension": "cbz", "isnew": false, "tags": "page:two",
+                "title": "Part 2", "pagecount": 2, "progress": 0,
+                "toc": [{"name": "Middle", "page": 2}]
+              }
+            ]
+          },
+          "total": 2,
+          "filtered": 2
+        }
+        """
+        let tankoubon = try JSONDecoder().decode(TankoubonFullResponse.self, from: Data(tankJson.utf8))
+        let extraction = try await ArchiveExtraction.extractForReading(
+            id: "TANK_1",
+            extractArchive: { id in
+                ArchiveExtractResponse(
+                    pages: ["./api/archives/\(id)/page?path=1.jpg", "./api/archives/\(id)/page?path=2.jpg"]
+                )
+            },
+            retrieveFullTankoubon: { _ in tankoubon }
+        )
+
+        XCTAssertEqual(extraction.pages, [
+            ReaderExtractedPage(archiveId: "A1", path: "./api/archives/A1/page?path=1.jpg", archivePageNumber: 1),
+            ReaderExtractedPage(archiveId: "A1", path: "./api/archives/A1/page?path=2.jpg", archivePageNumber: 2),
+            ReaderExtractedPage(archiveId: "A2", path: "./api/archives/A2/page?path=1.jpg", archivePageNumber: 1),
+            ReaderExtractedPage(archiveId: "A2", path: "./api/archives/A2/page?path=2.jpg", archivePageNumber: 2)
+        ])
+        XCTAssertEqual(extraction.tankoubonDetails?.toc, [
+            ArchiveChapter(name: "Intro", page: 1),
+            ArchiveChapter(name: "Part 2", page: 3),
+            ArchiveChapter(name: "Middle", page: 4)
+        ])
+        XCTAssertEqual(extraction.tankoubonDetails?.automaticChapterPages, [3])
     }
 
     func testCheckJobStatusAllowsStringId() async throws {
@@ -1083,7 +1515,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.checkJobStatus(id: 7).value
+        let actual = try await service.checkJobStatus(id: 7)
         XCTAssertEqual(actual.id, 7)
         XCTAssertEqual(actual.state, "finished")
         XCTAssertEqual(actual.task, "download_url")
@@ -1118,7 +1550,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.checkBasicJobStatus(id: 9).value
+        let actual = try await service.checkBasicJobStatus(id: 9)
         XCTAssertEqual(actual.state, "active")
         XCTAssertEqual(actual.task, "generate_page_thumbnails")
         XCTAssertEqual(actual.processedPages, Set([1, 3]))
@@ -1153,7 +1585,7 @@ class LANraragiServiceTest: LANreaderTestCase {
             )
         }
 
-        let actual = try await service.checkJobStatus(id: 7).value
+        let actual = try await service.checkJobStatus(id: 7)
         XCTAssertEqual(actual.id, 7)
         XCTAssertEqual(actual.state, "finished")
         XCTAssertEqual(actual.task, "download_url")
@@ -1197,7 +1629,7 @@ class LANraragiServiceTest: LANreaderTestCase {
                 )
             }
             let job = try await service.checkJobStatus(id: entry.id)
-                .value.toDownloadJob(url: "https://example.com/\(entry.id)")
+                .toDownloadJob(url: "https://example.com/\(entry.id)")
             XCTAssertEqual(job.id, entry.id)
             XCTAssertFalse(job.isActive)
             XCTAssertFalse(job.isSuccess)
@@ -1216,7 +1648,7 @@ class LANraragiServiceTest: LANreaderTestCase {
                     statusCode: 200, headers: ["Content-Type": "application/json"])
         }
 
-        _ = try await service.verifyClient(url: url, apiKey: apiKey)
+        _ = try await service.verifyClient(connection: ServerConnection(url: url, apiKey: apiKey))
     }
 
 }
