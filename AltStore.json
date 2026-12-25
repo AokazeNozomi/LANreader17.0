@@ -27,11 +27,11 @@
       ],
       "versions": [
         {
-          "version": "3.11.9",
-          "date": "2026-12-20T07:17:59",
-          "localizedDescription": "https://github.com/Doraemoe/LANreader/releases/tag/3.11.9-310",
-          "downloadURL": "https://github.com/AokazeNozomi/LANreader17.0/releases/download/v3.11.9/LANreader17_0-v3.11.9.ipa",
-          "size": 9863266,
+          "version": "3.11.10",
+          "date": "2026-12-25T19:36:46",
+          "localizedDescription": "https://github.com/Doraemoe/LANreader/releases/tag/3.11.10-326",
+          "downloadURL": "https://github.com/AokazeNozomi/LANreader17.0/releases/download/v3.11.10/LANreader17_0-v3.11.10.ipa",
+          "size": 9895641,
           "minOSVersion": "17.0"
         }
       ],
