@@ -1,5 +1,4 @@
 import XCTest
-import Alamofire
 import ComposableArchitecture
 import OHHTTPStubs
 import OHHTTPStubsSwift
@@ -40,27 +39,45 @@ final class LANraragiConfigFeatureTests: LANreaderTestCase {
         allowRequestsWithoutStubs()
         do {
             _ = try await LANraragiService.shared.verifyClient(
-                url: "http://100.64.0.1:3000",
-                apiKey: "apiKey"
+                connection: ServerConnection(url: "http://100.64.0.1:3000", apiKey: "apiKey")
             )
             XCTFail("expected App Transport Security to reject a plain HTTP Tailscale address")
         } catch {
-            XCTAssertTrue(
-                LANraragiConfigFeature.isInsecureConnectionFailure(error),
+            XCTAssertEqual(
+                error as? LANraragiError,
+                .insecureConnection,
                 "the real rejection must be recognised, got \(error)"
             )
         }
     }
 
-    func testTreatsOtherConnectionFailuresAsOrdinaryErrors() {
-        let unreachable = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)
+    func testTreatsOtherConnectionFailuresAsOrdinaryErrors() async {
+        stub(condition: isHost("100.64.0.1") && isPath("/api/info")) { @Sendable _ in
+            HTTPStubsResponse(error: URLError(.cannotConnectToHost))
+        }
+        var state = LANraragiConfigFeature.State()
+        state.formUrl = "http://100.64.0.1:3000"
+        state.formKey = "apiKey"
 
-        XCTAssertFalse(LANraragiConfigFeature.isInsecureConnectionFailure(unreachable))
-        XCTAssertFalse(
-            LANraragiConfigFeature.isInsecureConnectionFailure(
-                AFError.sessionTaskFailed(error: unreachable)
-            )
-        )
+        let isolatedService = LANraragiService()
+        let recorder = NotificationBannerRecorder()
+        let store = withDependencies {
+            $0.lanraragiService = isolatedService
+            $0.notificationBanner = recorder.client
+        } operation: {
+            TestStore(initialState: state) {
+                LANraragiConfigFeature()
+            }
+        }
+        store.timeout = .seconds(15)
+        store.exhaustivity = .off(showSkippedAssertions: false)
+
+        await store.send(.verifyServer)
+        await store.receive(\.verifyFailed)
+        await store.finish()
+        XCTAssertFalse(store.state.isVerifying)
+        XCTAssertNil(store.state.alert)
+        XCTAssertFalse(recorder.errorMessages.isEmpty)
     }
 
     func testVerifyServerEnablesServerProgressWhenAuthProgressHasApiKey() async {

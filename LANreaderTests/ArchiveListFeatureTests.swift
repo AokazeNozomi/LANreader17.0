@@ -23,7 +23,12 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
             GridFeature.State(archive: Shared(value: makeArchive(id: $0, fileExtension: "zip")))
         })
         state.archivesToDisplay = state.archives
-        let store = TestStore(initialState: state) { ArchiveListFeature() }
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: state) {
+            ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
+        }
         store.timeout = .seconds(5)
         await store.send(.confirmDelete) {
             $0.loading = true
@@ -36,9 +41,9 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
             $0.archivesToDisplay.remove(id: "archive-0")
             $0.$archiveItems.withLock { _ = $0.remove(id: "archive-0") }
             $0.loading = false
-            $0.errorMessage = String(localized: "archive.selected.delete.error")
         }
         await store.finish()
+        XCTAssertEqual(recorder.errorMessages, [String(localized: "archive.selected.delete.error")])
         XCTAssertNotNil(store.state.archives[id: "unselected"])
     }
 
@@ -219,8 +224,11 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
         initialState.archives = expectedArchiveListGridStates(in: &initialState, count: 1)
         initialState.archivesToDisplay = initialState.archives
 
+        let recorder = NotificationBannerRecorder()
         let store = TestStore(initialState: initialState) {
             ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
         }
         store.timeout = .seconds(5)
         store.exhaustivity = .off
@@ -229,15 +237,17 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
             $0.loading = true
             $0.pendingPage = 2
         }
-        await store.receive(\.setErrorMessage)
+        await store.receive(\.loadArchivesFailed)
+        await store.finish()
 
+        XCTAssertFalse(recorder.errorMessages.isEmpty)
         XCTAssertEqual(store.state.currentPage, 0)
         XCTAssertNil(store.state.pendingPage)
         XCTAssertEqual(store.state.archives.map(\.id), ["archive-0"])
     }
 
     @MainActor
-    func testClearingErrorMessagePreservesPendingLoadState() async {
+    func testNonLoadBannerPreservesPendingLoadState() async {
         var initialState = ArchiveListFeature.State(
             filter: SearchFilter(category: nil, filter: nil),
             loadOnAppear: false,
@@ -245,15 +255,22 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
         )
         initialState.loading = true
         initialState.pendingPage = 2
-        initialState.errorMessage = "Cache failed"
 
+        let recorder = NotificationBannerRecorder()
         let store = TestStore(initialState: initialState) {
             ArchiveListFeature()
+        } withDependencies: {
+            $0.notificationBanner = recorder.client
         }
 
-        await store.send(.setErrorMessage("")) {
-            $0.errorMessage = ""
-        }
+        await store.send(.nestedTankoubonRejected)
+        await store.finish()
+        XCTAssertTrue(store.state.loading)
+        XCTAssertEqual(store.state.pendingPage, 2)
+        XCTAssertEqual(
+            recorder.errorMessages,
+            [String(localized: "archive.selected.tankoubon.nested.error")]
+        )
     }
 
     @MainActor
@@ -423,10 +440,7 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
         let archiveId = "archive-to-cache"
         try stubArchiveListExtraction(
             id: archiveId,
-            pages: [
-                "./api/archives/\(archiveId)/page?path=001.jpg",
-                "./api/archives/\(archiveId)/page?path=002.jpg"
-            ]
+            pages: ["./api/archives/\(archiveId)/page?path=001.jpg", "./api/archives/\(archiveId)/page?path=002.jpg"]
         )
         let archive = ArchiveItem(
             id: archiveId, name: "Archive to Cache", extension: "zip",
@@ -434,9 +448,7 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
             toc: [ArchiveChapter(name: "Chapter", page: 1)]
         )
         var initialState = ArchiveListFeature.State(
-            filter: SearchFilter(category: nil, filter: nil),
-            loadOnAppear: false,
-            currentTab: .library
+            filter: SearchFilter(category: nil, filter: nil), loadOnAppear: false, currentTab: .library
         )
         initialState.archives = [GridFeature.State(archive: Shared(value: archive))]
 
@@ -444,22 +456,20 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
         let cover = Data([0xFF, 0xD8, 0xFF, 0xDB])
         var thumbnail = ArchiveThumbnail(id: archiveId, thumbnail: cover, lastUpdate: Date())
         try database.saveArchiveThumbnail(&thumbnail)
-        let service = try await makeStubbedPageDownloadService(for: self, archiveIds: [archiveId])
-        let store = TestStore(initialState: initialState) {
-            ArchiveListFeature()
-        } withDependencies: {
+        let services = try await makeStubbedPageDownloadService(for: self, archiveIds: [archiveId])
+        let recorder = NotificationBannerRecorder()
+        let store = TestStore(initialState: initialState) { ArchiveListFeature() } withDependencies: {
             $0.appDatabase = database
-            $0.lanraragiService = service
+            $0.lanraragiService = services.api
+            $0.cacheDownloadService = services.cache
+            $0.notificationBanner = recorder.client
         }
         store.timeout = .seconds(5)
 
-        await store.send(.cacheArchive(archiveId)) {
-            $0.cachingArchiveIds = [archiveId]
-        }
-        await store.receive(.cacheArchiveFinished(archiveId)) {
-            $0.cachingArchiveIds = []
-            $0.successMessage = String(localized: "archive.cache.added")
-        }
+        await store.send(.cacheArchive(archiveId)) { $0.cachingArchiveIds = [archiveId] }
+        await store.receive(.cacheArchiveFinished(archiveId)) { $0.cachingArchiveIds = [] }
+        await store.finish()
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.cache.added")])
 
         let cache = try XCTUnwrap(database.readCache(archiveId))
         XCTAssertEqual(cache.title, archive.name)
@@ -528,10 +538,12 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
             HTTPStubsResponse(data: Data(), statusCode: 204, headers: nil)
         }
         let database = try makeArchiveListTestDatabase()
+        let recorder = NotificationBannerRecorder()
         let store = TestStore(initialState: makePaginatedArchiveListState()) {
             ArchiveListFeature()
         } withDependencies: {
             $0.appDatabase = database
+            $0.notificationBanner = recorder.client
         }
         store.timeout = .seconds(5)
 
@@ -539,11 +551,11 @@ final class ArchiveListFeatureTests: LANreaderTestCase {
         await store.send(.load) {
             $0.loading = true
         }
-        await store.receive(.setErrorMessage(expectedMessage)) {
+        await store.receive(.loadArchivesFailed) {
             $0.loading = false
-            $0.errorMessage = expectedMessage
         }
         await store.finish()
+        XCTAssertEqual(recorder.errorMessages, [expectedMessage])
     }
 
 }
@@ -588,9 +600,15 @@ struct TwoArchiveLists {
 func makeStubbedPageDownloadService(
     for test: XCTestCase,
     archiveIds: [String]
-) async throws -> LANraragiService {
-    let service = LANraragiService(backgroundSessionConfiguration: .ephemeral)
-    _ = try await service.verifyClient(url: "https://localhost", apiKey: "apiKey")
+) async throws -> (api: LANraragiService, cache: CacheDownloadService) {
+    let api = LANraragiService()
+    _ = try await api.verifyClient(
+        connection: ServerConnection(url: "https://localhost", apiKey: "apiKey")
+    )
+    let cache = CacheDownloadService(
+        connectionProvider: { await api.currentConnection },
+        sessionConfiguration: .ephemeral
+    )
     for id in archiveIds {
         stub(condition: isHost("localhost") && isPath("/api/archives/\(id)/page") && isMethodGET()) { @Sendable _ in
             HTTPStubsResponse(data: Data(), statusCode: 404, headers: nil)
@@ -598,18 +616,18 @@ func makeStubbedPageDownloadService(
     }
     test.addTeardownBlock {
         for id in archiveIds {
-            await service.removeCachedPages(archiveId: id)
+            await cache.removeCachedPages(archiveId: id)
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while ContinuousClock.now < deadline {
-            let active = await service.activeCacheDownloadIDs()
+            let active = await cache.activeCacheDownloadIDs()
             if archiveIds.allSatisfy({ !active.contains($0) }) {
                 break
             }
             try? await Task.sleep(for: .milliseconds(10))
         }
     }
-    return service
+    return (api, cache)
 }
 
 /// Stubs `/api/search` only for the given `start` offset, so a mismatched offset simply

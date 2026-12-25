@@ -66,7 +66,7 @@ final class ArchiveDetailsTagParserTests: LANreaderTestCase {
         )
         let state = ArchiveDetailsFeature.State(
             archive: archive,
-            tankoubonMetadata: metadata
+            target: .tankoubon(metadata)
         )
         XCTAssertEqual(state.title, "Tank title")
         XCTAssertEqual(state.editableTags, "artist:tank")
@@ -131,15 +131,14 @@ final class ArchiveDetailsTagParserTests: LANreaderTestCase {
         let store = TestStore(
             initialState: ArchiveDetailsFeature.State(
                 archive: archive,
-                tankoubonMetadata: metadata
+                target: .tankoubon(metadata)
             )
         ) {
             ArchiveDetailsFeature()
         }
 
         await store.send(.updateLocalTankoubonMetadata("New title", "artist:new,series:one")) {
-            $0.tankoubonMetadata?.name = "New title"
-            $0.tankoubonMetadata?.tags = "artist:new,series:one"
+            $0.updateTankoubonMetadata(title: "New title", tags: "artist:new,series:one")
             $0.$archive.withLock {
                 $0.name = "New title"
                 $0.tags = "artist:new,series:one,artist:first"
@@ -163,7 +162,7 @@ final class ArchiveDetailsTagParserTests: LANreaderTestCase {
         )
         try database.saveCache(&cache)
 
-        let cacheFolder = LANraragiService.cachePath!
+        let cacheFolder = PageStorage.cachePath!
             .appendingPathComponent(id, conformingTo: .folder)
         try? FileManager.default.removeItem(at: cacheFolder)
         try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
@@ -177,14 +176,18 @@ final class ArchiveDetailsTagParserTests: LANreaderTestCase {
 
         let state = ArchiveDetailsFeature.State(
             archive: Shared(value: cache.toArchiveItem()),
-            cached: true
+            target: .cache
         )
-        XCTAssertEqual(state.deleteTarget, .cache)
+        XCTAssertEqual(state.target, .cache)
 
         let store = TestStore(initialState: state) {
             ArchiveDetailsFeature()
         } withDependencies: {
             $0.appDatabase = database
+            $0.cacheDownloadService = CacheDownloadService(
+                connectionProvider: { ServerConnection() },
+                sessionConfiguration: .ephemeral
+            )
         }
 
         await store.send(.confirmDelete) {
@@ -196,6 +199,25 @@ final class ArchiveDetailsTagParserTests: LANreaderTestCase {
 
         XCTAssertNil(try database.readCache(id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: cacheFolder.path))
+    }
+
+    @MainActor
+    func testUpdateArchiveMetadataSkipsCacheAndUntypedTankoubon() async {
+        let cachedStore = TestStore(
+            initialState: ArchiveDetailsFeature.State(
+                archive: Shared(value: makeDetailsArchive(id: "arc1")),
+                target: .cache
+            )
+        ) { ArchiveDetailsFeature() }
+        await cachedStore.send(.updateArchiveMetadata)
+
+        let untypedTankStore = TestStore(
+            initialState: ArchiveDetailsFeature.State(
+                archive: Shared(value: makeDetailsArchive(id: "TANK_1783084742")),
+                target: .archive
+            )
+        ) { ArchiveDetailsFeature() }
+        await untypedTankStore.send(.updateArchiveMetadata)
     }
 }
 
@@ -236,7 +258,11 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
         readerState.currentTankoubonDetails = metadata
         initialState.path.append(.reader(readerState))
 
-        let store = try makeFlowLibraryTestStore(initialState: initialState)
+        let recorder = NotificationBannerRecorder()
+        let store = try makeFlowLibraryTestStore(
+            initialState: initialState,
+            notificationBanner: recorder.client
+        )
         let readerID = try XCTUnwrap(store.state.path.ids.first)
         await store.send(.path(.element(id: readerID, action: .reader(.openDetailsTapped))))
         let detailsID = try XCTUnwrap(store.state.path.ids.last)
@@ -247,7 +273,8 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
             action: .details(.binding(.set(\.editableTags, "artist:new,series:one")))
         )))
         await store.send(.path(.element(id: detailsID, action: .details(.updateArchiveMetadata))))
-        await store.receive(\.path[id: detailsID].details.setSuccessMessage, timeout: .seconds(5))
+        await store.finish(timeout: .seconds(5))
+        XCTAssertEqual(recorder.successMessages, [String(localized: "archive.metadata.update.success")])
 
         await store.send(.path(.popFrom(id: detailsID)))
         guard case let .reader(syncedReader) = store.state.path[id: readerID] else {
@@ -340,6 +367,7 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
             sendFlowActionWithoutAnimation(store, .archiveList(.openReader(archiveId: archive.id, fromStart: false)))
             await waitUntil { nav.viewControllers.count == 2 }
             let outerReaderID = try XCTUnwrap(store.path.ids.last)
+            await waitUntil { store.path[id: outerReaderID, case: \.reader]?.canOpenDetails == true }
 
             sendFlowActionWithoutAnimation(
                 store, .path(.element(id: outerReaderID, action: .reader(.openDetailsTapped)))
@@ -362,6 +390,7 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
             )))
             await waitUntil { nav.viewControllers.count == 5 }
             let innerReaderID = try XCTUnwrap(store.path.ids.last)
+            await waitUntil { store.path[id: innerReaderID, case: \.reader]?.canOpenDetails == true }
 
             sendFlowActionWithoutAnimation(
                 store, .path(.element(id: innerReaderID, action: .reader(.openDetailsTapped)))
@@ -424,11 +453,11 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
                 .cache(CacheFeature.State()),
                 .reader(ArchiveReaderFeature.State(
                     currentArchiveId: archive.id, allArchives: [sharedArchive], cached: true)),
-                .details(ArchiveDetailsFeature.State(archive: sharedArchive, cached: true)),
+                .details(ArchiveDetailsFeature.State(archive: sharedArchive, target: .cache)),
                 .search(SearchFeature.State(keyword: "artist:dup")),
                 .reader(ArchiveReaderFeature.State(
                     currentArchiveId: archive.id, allArchives: [sharedArchive], cached: false)),
-                .details(ArchiveDetailsFeature.State(archive: sharedArchive, cached: false)),
+                .details(ArchiveDetailsFeature.State(archive: sharedArchive, target: .archive)),
                 .search(SearchFeature.State(keyword: "artist:dup")),
                 .reader(ArchiveReaderFeature.State(
                     currentArchiveId: archive.id, allArchives: [sharedArchive], cached: false))
@@ -505,7 +534,7 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
             readerState.$showStamps = Shared(value: true)
             readerState.stamp.supported = true
             var page = PageFeature.State(archiveId: archive.id, pageId: "/page/1", pageNumber: 1)
-            page.imageLoaded = true
+            page.loadState = .loaded()
             readerState.pages = [page]
             var initialState = LibraryFeature.State()
             initialState.path.append(.reader(readerState))
@@ -562,8 +591,13 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
             let readerID = try XCTUnwrap(store.path.ids.last)
             await waitUntil { store.path[id: readerID, case: \.reader]?.canOpenDetails == true }
             sendFlowActionWithoutAnimation(store, .path(.element(id: readerID, action: .reader(.openDetailsTapped))))
-            await waitUntil { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
+            await waitUntil {
+                nav.viewControllers.count == 3
+                    && nav.transitionCoordinator == nil
+                    && nav.topViewController?.viewIfLoaded?.window != nil
+            }
             await drainMainQueue()
+            try? await Task.sleep(for: .milliseconds(50))
 
             nav.popViewController(animated: false)
             await waitUntil { store.path.count == 1 }
@@ -573,8 +607,13 @@ final class ArchiveFlowConsistencyTests: LANreaderTestCase {
 
             await waitUntil { store.path[id: readerID, case: \.reader]?.canOpenDetails == true }
             sendFlowActionWithoutAnimation(store, .path(.element(id: readerID, action: .reader(.openDetailsTapped))))
-            await waitUntil { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
+            await waitUntil {
+                nav.viewControllers.count == 3
+                    && nav.transitionCoordinator == nil
+                    && nav.topViewController?.viewIfLoaded?.window != nil
+            }
             await drainMainQueue()
+            try? await Task.sleep(for: .milliseconds(50))
             nav.popToRootViewController(animated: false)
             await waitUntil { store.path.isEmpty }
             XCTAssertEqual(nav.viewControllers.count, 1)
@@ -612,13 +651,17 @@ private func drainMainQueue() async {
 @MainActor
 private func makeFlowLibraryTestStore(
     initialState: LibraryFeature.State,
-    database: AppDatabase? = nil
+    database: AppDatabase? = nil,
+    notificationBanner: NotificationBannerClient? = nil
 ) throws -> TestStoreOf<LibraryFeature> {
     let database = try database ?? AppDatabase(DatabaseQueue())
     let store = TestStore(initialState: initialState) {
         LibraryFeature()
     } withDependencies: {
         $0.appDatabase = database
+        if let notificationBanner {
+            $0.notificationBanner = notificationBanner
+        }
     }
     store.exhaustivity = .off
     return store

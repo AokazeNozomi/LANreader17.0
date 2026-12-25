@@ -1,32 +1,7 @@
 //  Created 22/8/20.
 import ComposableArchitecture
 import SwiftUI
-import NotificationBannerSwift
 import Logging
-
-@MainActor
-func showNotificationBanner(title: String, subtitle: String, style: BannerStyle) {
-    let banner = FloatingNotificationBanner(title: title, subtitle: subtitle, style: style)
-    let safeAreaInsets = UIApplication.shared.connectedScenes
-        .compactMap { $0 as? UIWindowScene }
-        .flatMap(\.windows)
-        .first(where: \.isKeyWindow)?
-        .safeAreaInsets ?? .zero
-
-    banner.show(
-        edgeInsets: notificationBannerEdgeInsets(safeAreaInsets: safeAreaInsets),
-        cornerRadius: 14
-    )
-}
-
-func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets {
-    UIEdgeInsets(
-        top: safeAreaInsets.top + 8,
-        left: safeAreaInsets.left + 8,
-        bottom: 8,
-        right: safeAreaInsets.right + 8
-    )
-}
 
 @Reducer public struct AppFeature: Sendable {
     private let logger = Logger(label: "AppFeature")
@@ -37,14 +12,14 @@ func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets 
         var selectedTab: TabName = .library
 
         @SharedReader(.appStorage(SettingsKey.lanraragiUrl)) var lanraragiUrl = ""
+        @SharedReader(.appStorage(SettingsKey.lanraragiApiKey)) var lanraragiApiKey = ""
+        @Shared(.appStorage(SettingsKey.serverProgress)) var serverProgress = false
         @SharedReader(.appStorage(SettingsKey.passcode)) var storedPasscode = ""
         @SharedReader(.appStorage(SettingsKey.blurInterfaceWhenInactive)) var blurInterfaceWhenInactive = false
 
         @Shared(.archive) var archiveItems: IdentifiedArrayOf<ArchiveItem> = []
 
         var pendingDeepLink: DeepLinkRoute?
-        var successMessage = ""
-        var errorMessage = ""
 
         var library = LibraryFeature.State()
         var category = CategoryFeature.State()
@@ -78,15 +53,16 @@ func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets 
 
         case selectTab(TabName)
         case showLockScreen
+        case checkServerVersionAtStartup
+        case serverCapabilitiesResolved(connection: ServerConnection, capabilities: ServerCapabilities)
         case openURL(URL)
         case deepLinkArchiveLoaded(ArchiveItem, cached: Bool)
         case queueUrlDownload(URL)
-        case setErrorMessage(String)
-        case setSuccessMessage(String)
     }
 
     @Dependency(\.lanraragiService) var service
     @Dependency(\.appDatabase) var database
+    @Dependency(\.notificationBanner) var notificationBanner
 
     public var body: some Reducer<State, Action> {
         BindingReducer()
@@ -114,6 +90,26 @@ func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets 
                     LockScreenFeature.State(lockState: .normal)
                 )
                 return .none
+            case .checkServerVersionAtStartup:
+                let connection = ServerConnection(url: state.lanraragiUrl, apiKey: state.lanraragiApiKey)
+                guard connection.isConfigured else {
+                    logger.info("No server URL configured, skipping version check")
+                    return .none
+                }
+                return .run { send in
+                    if let capabilities = await service.checkServerVersion(connection: connection) {
+                        await send(.serverCapabilitiesResolved(connection: connection, capabilities: capabilities))
+                    }
+                }
+            case let .serverCapabilitiesResolved(connection, capabilities):
+                let currentConnection = ServerConnection(url: state.lanraragiUrl, apiKey: state.lanraragiApiKey)
+                guard currentConnection == connection else {
+                    return .none
+                }
+                if let supportsServerProgress = capabilities.supportsServerProgress {
+                    state.$serverProgress.withLock { $0 = supportsServerProgress }
+                }
+                return .none
             case .destination(.dismiss):
                 guard let route = state.pendingDeepLink else {
                     return .none
@@ -137,23 +133,28 @@ func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets 
                 }
                 return openOrQueueDeepLink(.reader(archive, cached: cached), state: &state)
             case let .queueUrlDownload(url):
-                return .run { send in
-                    let response = try await service.queueUrlDownload(downloadUrl: url.absoluteString).value
+                return .run { _ in
+                    let response = try await service.queueUrlDownload(downloadUrl: url.absoluteString)
                     guard var downloadJob = response.toQueuedDownloadJob(lastUpdate: Date()) else {
-                        await send(.setErrorMessage(String(localized: "error.download.queue")))
+                        await notificationBanner.showError(String(localized: "error.download.queue"))
                         return
                     }
                     try database.saveDownloadJob(&downloadJob)
-                    await send(.setSuccessMessage(String(localized: "download.queue.success")))
-                } catch: { error, send in
+                    await notificationBanner.showSuccess(String(localized: "download.queue.success"))
+                } catch: { error, _ in
                     logger.error("failed to queue url to download. url=\(url) \(error)")
-                    await send(.setErrorMessage(error.localizedDescription))
+                    await notificationBanner.showError(error.localizedDescription)
                 }
-            case let .setErrorMessage(message):
-                state.errorMessage = message
-                return .none
-            case let .setSuccessMessage(message):
-                state.successMessage = message
+            case let .library(.path(.element(
+                id: _, action: .reader(.finishThumbnailLoading(updatedArchiveId: .some(id)))
+            ))),
+                let .category(.path(.element(
+                    id: _, action: .reader(.finishThumbnailLoading(updatedArchiveId: .some(id)))
+                ))),
+                let .search(.path(.element(
+                    id: _, action: .reader(.finishThumbnailLoading(updatedArchiveId: .some(id)))
+                ))):
+                refreshThumbnail(archiveId: id, state: &state)
                 return .none
             default:
                 return .none
@@ -194,32 +195,20 @@ func notificationBannerEdgeInsets(safeAreaInsets: UIEdgeInsets) -> UIEdgeInsets 
                 await send(.deepLinkArchiveLoaded(cache.toArchiveItem(), cached: true))
                 return
             }
-            do {
-                let archive = if id.isTankoubonArchiveId {
-                    try await tankoubonArchiveItem(id: id)
-                } else {
-                    try await service.retrieveArchiveMetadata(id: id).value.toArchiveItem()
-                }
-                await send(.deepLinkArchiveLoaded(archive, cached: false))
-            } catch {
-                logger.error("failed to open archive from link. id=\(id) \(error)")
-                await send(.setErrorMessage(String(localized: "error.deeplink.archive")))
-            }
+            let archive = try await service.retrieveItemMetadata(id: id)
+            await send(.deepLinkArchiveLoaded(archive, cached: false))
+        } catch: { error, _ in
+            logger.error("failed to open archive from link. id=\(id) \(error)")
+            await notificationBanner.showError(String(localized: "error.deeplink.archive"))
         }
     }
 
-    private func tankoubonArchiveItem(id: String) async throws -> ArchiveItem {
-        let tankoubon = try await service.retrieveFullTankoubon(id: id).value.result
-        return ArchiveItem(
-            id: tankoubon.id,
-            name: tankoubon.name ?? "",
-            extension: "",
-            tags: tankoubon.tags ?? "",
-            isNew: false,
-            progress: tankoubon.progress ?? 0,
-            pagecount: tankoubon.fullData?.reduce(0) { $0 + $1.pagecount } ?? 0,
-            dateAdded: nil
-        )
+    private func refreshThumbnail(archiveId: String, state: inout State) {
+        state.library.archiveList.refreshThumbnail(id: archiveId)
+        state.search.root.archiveList.refreshThumbnail(id: archiveId)
+        refreshThumbnailInPath(archiveId: archiveId, in: &state.library.path)
+        refreshThumbnailInPath(archiveId: archiveId, in: &state.category.path)
+        refreshThumbnailInPath(archiveId: archiveId, in: &state.search.path)
     }
 
     @Reducer
@@ -257,26 +246,6 @@ struct ContentView: View {
             }
             .onOpenURL { url in
                 store.send(.openURL(url))
-            }
-            .onChange(of: store.errorMessage) {
-                if !store.errorMessage.isEmpty {
-                    showNotificationBanner(
-                        title: String(localized: "error"),
-                        subtitle: store.errorMessage,
-                        style: .danger
-                    )
-                    store.send(.setErrorMessage(""))
-                }
-            }
-            .onChange(of: store.successMessage) {
-                if !store.successMessage.isEmpty {
-                    showNotificationBanner(
-                        title: String(localized: "success"),
-                        subtitle: store.successMessage,
-                        style: .success
-                    )
-                    store.send(.setSuccessMessage(""))
-                }
             }
     }
 }

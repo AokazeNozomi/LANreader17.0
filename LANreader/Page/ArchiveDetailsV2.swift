@@ -13,45 +13,53 @@ import GRDBQuery
         @Shared(.category) var categoryItems: IdentifiedArrayOf<CategoryItem> = []
         @Shared var archive: ArchiveItem
 
+        public enum Target: Equatable, Sendable {
+            case cache
+            case archive
+            case tankoubon(TankoubonDetailsMetadata)
+        }
+
         var editMode: EditMode = .inactive
         var title = ""
         var editableTags = ""
         var readOnlyTags = ""
-        var tankoubonMetadata: TankoubonDetailsMetadata?
-        var errorMessage = ""
-        var successMessage = ""
+        var target: Target
         var loading = false
-        let cached: Bool
         var showAlert: Bool = false
 
         init(
             archive: Shared<ArchiveItem>,
-            cached: Bool = false,
-            tankoubonMetadata: TankoubonDetailsMetadata? = nil
+            target: Target = .archive
         ) {
             self._archive = archive
-            self.cached = cached
-            self.tankoubonMetadata = tankoubonMetadata
-            self.title = tankoubonMetadata?.name ?? archive.wrappedValue.name
-            self.editableTags = tankoubonMetadata?.tags ?? archive.wrappedValue.tags
-            self.readOnlyTags = tankoubonMetadata?.includedArchiveTags ?? ""
-        }
-
-        var isTankoubon: Bool {
-            archive.id.isTankoubonArchiveId
-        }
-
-        enum DeleteTarget: Equatable {
-            case cache
-            case archive
-            case tankoubon
-        }
-
-        var deleteTarget: DeleteTarget {
-            if cached {
-                return .cache
+            self.target = target
+            if case let .tankoubon(metadata) = target {
+                self.title = metadata.name ?? archive.wrappedValue.name
+                self.editableTags = metadata.tags
+                self.readOnlyTags = metadata.includedArchiveTags
+            } else {
+                self.title = archive.wrappedValue.name
+                self.editableTags = archive.wrappedValue.tags
+                self.readOnlyTags = ""
             }
-            return isTankoubon ? .tankoubon : .archive
+        }
+
+        var cached: Bool {
+            target == .cache
+        }
+
+        var tankoubonMetadata: TankoubonDetailsMetadata? {
+            if case let .tankoubon(metadata) = target {
+                return metadata
+            }
+            return nil
+        }
+
+        mutating func updateTankoubonMetadata(title: String, tags: String) {
+            guard case var .tankoubon(metadata) = target else { return }
+            metadata.name = title
+            metadata.tags = tags
+            target = .tankoubon(metadata)
         }
     }
 
@@ -65,17 +73,18 @@ import GRDBQuery
         case removeArchiveFromCategory(String)
         case updateLocalCategoryItems(String, String, Bool)
         case updateLocalTankoubonMetadata(String, String)
-        case setErrorMessage(String)
-        case setSuccessMessage(String)
         case confirmDelete
 
         case deleteButtonTapped
         case deleteSuccess
+        case deleteFailed
         case tagTapped(String)
     }
 
     @Dependency(\.lanraragiService) var service
+    @Dependency(\.cacheDownloadService) var cacheDownloadService
     @Dependency(\.appDatabase) var database
+    @Dependency(\.notificationBanner) var notificationBanner
 
     public var body: some ReducerOf<Self> {
         BindingReducer()
@@ -83,28 +92,35 @@ import GRDBQuery
         Reduce { state, action in
             switch action {
             case .updateArchiveMetadata:
+                guard state.target != .cache else { return .none }
+                if state.target == .archive && state.archive.id.isTankoubonArchiveId {
+                    return .none
+                }
                 return .run { [state] send in
-                    if let tankoubonMetadata = state.tankoubonMetadata {
+                    switch state.target {
+                    case let .tankoubon(tankoubonMetadata):
                         _ = try await service.updateTankoubon(
                             id: tankoubonMetadata.id,
                             name: state.title,
                             tags: state.editableTags
-                        ).value
+                        )
                         await send(.updateLocalTankoubonMetadata(state.title, state.editableTags))
-                    } else {
+                    case .archive:
                         var archive = state.archive
                         archive.name = state.title
                         archive.tags = state.editableTags
-                        _ = try await service.updateArchive(archive: archive).value
+                        _ = try await service.updateArchive(archive: archive)
                         state.$archive.withLock { $0.name = state.title }
                         state.$archive.withLock { $0.tags = state.editableTags }
+                    case .cache:
+                        return
                     }
-                    await send(.setSuccessMessage(
-                        String(localized: "archive.metadata.update.success"))
+                    await notificationBanner.showSuccess(
+                        String(localized: "archive.metadata.update.success")
                     )
-                } catch: { [id = state.archive.id] error, send in
+                } catch: { [id = state.archive.id] error, _ in
                     logger.error("failed to update archive. id=\(id) \(error)")
-                    await send(.setErrorMessage(error.localizedDescription))
+                    await notificationBanner.showError(error.localizedDescription)
                 }
             case .loadLocalFields:
                 guard state.editMode != .active else { return .none }
@@ -117,46 +133,48 @@ import GRDBQuery
                 return .none
             case .confirmDelete:
                 state.loading = true
-                if state.cached {
+                switch state.target {
+                case .cache:
                     return .run { [id = state.archive.id] send in
-                        let deleted = try database.deleteCache(id)
+                        let deleted = try await cacheDownloadService.removeCachedArchive(
+                            archiveId: id,
+                            database: database
+                        )
                         guard deleted else {
-                            await send(.setErrorMessage(
+                            await send(.deleteFailed)
+                            await notificationBanner.showError(
                                 String(localized: "archive.cache.remove.failed")
-                            ))
+                            )
                             return
                         }
-                        await service.removeCachedPages(archiveId: id)
                         await send(.deleteSuccess)
                     } catch: { [id = state.archive.id] error, send in
                         logger.error("failed to remove archive cache, id=\(id) \(error)")
-                        await send(.setErrorMessage(error.localizedDescription))
+                        await send(.deleteFailed)
+                        await notificationBanner.showError(error.localizedDescription)
                     }
-                }
-                return .run { [id = state.archive.id] send in
-                    let response = if id.isTankoubonArchiveId {
-                        try await service.deleteTankoubon(id: id).value
-                    } else {
-                        try await service.deleteArchive(id: id).value
+                case .archive, .tankoubon:
+                    return .run { [id = state.archive.id] send in
+                        let response = try await service.deleteItem(id: id)
+                        if response.success == 1 {
+                            await send(.deleteSuccess)
+                        } else {
+                            await send(.deleteFailed)
+                            await notificationBanner.showError(String(localized: "error.archive.delete"))
+                        }
+                    } catch: { [id = state.archive.id] error, send in
+                        logger.error("failed to delete archive, id=\(id) \(error)")
+                        await send(.deleteFailed)
+                        await notificationBanner.showError(error.localizedDescription)
                     }
-                    if response.success == 1 {
-                        await send(.deleteSuccess)
-                    } else {
-                        await send(.setErrorMessage(String(localized: "error.archive.delete")))
-                    }
-                } catch: { [id = state.archive.id] error, send in
-                    logger.error("failed to delete archive, id=\(id) \(error)")
-                    await send(.setErrorMessage(error.localizedDescription))
                 }
             case .loadCategory:
                 return .run { send in
-                    let categories = try await service.retrieveCategories().value
-                    let items = categories.map { $0.toCategoryItem() }
-                        .sorted { $0.pinned == "1" && $1.pinned != "1" }
+                    let items = try await service.retrieveCategoryItems()
                     await send(.populateCategory(items))
-                } catch: { error, send in
+                } catch: { error, _ in
                     logger.error("failed to load category. \(error)")
-                    await send(.setErrorMessage(error.localizedDescription))
+                    await notificationBanner.showError(error.localizedDescription)
                 }
             case let .populateCategory(items):
                 state.$categoryItems.withLock { $0 = IdentifiedArray(uniqueElements: items) }
@@ -167,23 +185,23 @@ import GRDBQuery
                     if categoryArchives?.contains(state.archive.id) == false {
                         let response = try await service.addArchiveToCategory(
                             categoryId: categoryId, archiveId: state.archive.id
-                        ).value
+                        )
                         if response.success == 1 {
-                            await send(.setSuccessMessage(
-                                String(localized: "archive.category.add.success"))
+                            await notificationBanner.showSuccess(
+                                String(localized: "archive.category.add.success")
                             )
                             await send(.updateLocalCategoryItems(state.archive.id, categoryId, true))
                         } else {
-                            await send(.setErrorMessage(
-                                String(localized: "archive.category.add.error"))
+                            await notificationBanner.showError(
+                                String(localized: "archive.category.add.error")
                             )
                         }
                     }
-                } catch: { [id = state.archive.id] error, send in
+                } catch: { [id = state.archive.id] error, _ in
                     logger.error(
                         "failed to add archive to category. categoryId=\(categoryId), archiveId=\(id) \(error)"
                     )
-                    await send(.setErrorMessage(error.localizedDescription))
+                    await notificationBanner.showError(error.localizedDescription)
                 }
             case let .removeArchiveFromCategory(categoryId):
                 return .run { [state] send in
@@ -191,23 +209,23 @@ import GRDBQuery
                     if categoryArchives?.contains(state.archive.id) == true {
                         let response = try await service.removeArchiveFromCategory(
                             categoryId: categoryId, archiveId: state.archive.id
-                        ).value
+                        )
                         if response.success == 1 {
-                            await send(.setSuccessMessage(
-                                String(localized: "archive.category.remove.success"))
+                            await notificationBanner.showSuccess(
+                                String(localized: "archive.category.remove.success")
                             )
                             await send(.updateLocalCategoryItems(state.archive.id, categoryId, false))
                         } else {
-                            await send(.setErrorMessage(
-                                String(localized: "archive.category.remove.error"))
+                            await notificationBanner.showError(
+                                String(localized: "archive.category.remove.error")
                             )
                         }
                     }
-                } catch: { [id = state.archive.id] error, send in
+                } catch: { [id = state.archive.id] error, _ in
                     logger.error(
                         "failed to remove archive from category. categoryId=\(categoryId), archiveId=\(id) \(error)"
                     )
-                    await send(.setErrorMessage(error.localizedDescription))
+                    await notificationBanner.showError(error.localizedDescription)
                 }
             case let .updateLocalCategoryItems(archiveId, categoryId, isAdd):
                 if isAdd {
@@ -223,19 +241,12 @@ import GRDBQuery
                 }
                 return .none
             case let .updateLocalTankoubonMetadata(title, tags):
-                state.tankoubonMetadata?.name = title
-                state.tankoubonMetadata?.tags = tags
+                guard case .tankoubon = state.target else { return .none }
+                state.updateTankoubonMetadata(title: title, tags: tags)
                 state.$archive.withLock { $0.name = title }
                 if let tankoubonMetadata = state.tankoubonMetadata {
                     state.$archive.withLock { $0.tags = tankoubonMetadata.combinedTags }
                 }
-                return .none
-            case let .setErrorMessage(message):
-                state.errorMessage = message
-                state.loading = false
-                return .none
-            case let .setSuccessMessage(message):
-                state.successMessage = message
                 return .none
             case .deleteSuccess:
                 state.loading = false
@@ -244,6 +255,9 @@ import GRDBQuery
                         _ = $0.remove(id: state.archive.id)
                     }
                 }
+                return .none
+            case .deleteFailed:
+                state.loading = false
                 return .none
             case .tagTapped:
                 return .none
@@ -267,7 +281,7 @@ struct ArchiveDetailsV2: View {
     }
 
     var body: some View {
-        let deleteConfirmationTitle: LocalizedStringKey = switch store.deleteTarget {
+        let deleteConfirmationTitle: LocalizedStringKey = switch store.target {
         case .cache:
             "archive.cache.remove.message"
         case .archive:
@@ -337,33 +351,13 @@ struct ArchiveDetailsV2: View {
                 store.send(.confirmDelete)
             }
         } message: {
-            if store.deleteTarget == .tankoubon {
+            if case .tankoubon = store.target {
                 Text("archive.delete.tankoubon.confirm.message")
             }
         }
         .onChange(of: store.editMode) { oldMode, newMode in
             if oldMode == .active && newMode == .inactive {
                 store.send(.updateArchiveMetadata)
-            }
-        }
-        .onChange(of: store.successMessage) {
-            if !store.successMessage.isEmpty {
-                showNotificationBanner(
-                    title: String(localized: "success"),
-                    subtitle: store.successMessage,
-                    style: .success
-                )
-                store.send(.setSuccessMessage(""))
-            }
-        }
-        .onChange(of: store.errorMessage) {
-            if !store.errorMessage.isEmpty {
-                showNotificationBanner(
-                    title: String(localized: "error"),
-                    subtitle: store.errorMessage,
-                    style: .danger
-                )
-                store.send(.setErrorMessage(""))
             }
         }
     }
@@ -446,7 +440,7 @@ struct ArchiveDetailsV2: View {
                 }
             }
 
-            if store.tankoubonMetadata != nil {
+            if case .tankoubon = store.target {
                 tankTagsView(store: store, editableGroups: editableGroups, readOnlyGroups: readOnlyGroups)
             } else {
                 archiveTagsView(store: store, groups: editableGroups)
@@ -554,7 +548,7 @@ struct ArchiveDetailsV2: View {
                 role: .destructive,
                 action: { store.send(.deleteButtonTapped) },
                 label: {
-                    let titleKey: LocalizedStringKey = switch store.deleteTarget {
+                    let titleKey: LocalizedStringKey = switch store.target {
                     case .cache:
                         "archive.cache.remove"
                     case .archive:

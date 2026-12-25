@@ -9,10 +9,10 @@ import os
 @testable import LANreader
 
 final class CategoryFeatureTests: LANreaderTestCase {
-    override func setUp() async throws {
-        try await super.setUp()
-        UserDefaults.standard.set("https://localhost", forKey: SettingsKey.lanraragiUrl)
-        UserDefaults.standard.set("apiKey", forKey: SettingsKey.lanraragiApiKey)
+    private let testConnection = ServerConnection(url: TestServer.url, apiKey: TestServer.apiKey)
+
+    private func makeService() -> LANraragiService {
+        LANraragiService(connection: testConnection)
     }
 
     @MainActor
@@ -30,20 +30,20 @@ final class CategoryFeatureTests: LANreaderTestCase {
         let state = CategoryFeature.State()
         state.$categoryItems.withLock { $0 = [] }
         defer { state.$categoryItems.withLock { $0 = [] } }
+        let recorder = NotificationBannerRecorder()
         let store = TestStore(initialState: state) { CategoryFeature() } withDependencies: {
-            $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
+            $0.lanraragiService = makeService()
+            $0.notificationBanner = recorder.client
         }
         store.exhaustivity = .off
         await store.send(.loadCategory(true)) {
             $0.showLoading = true
         }
-        await store.receive(\.setErrorMessage)
+        await store.receive(\.loadCategoryFailed)
+        await store.finish()
         XCTAssertFalse(store.state.showLoading)
-        XCTAssertFalse(store.state.errorMessage.isEmpty)
+        XCTAssertFalse(recorder.errorMessages.isEmpty)
         XCTAssertTrue(store.state.categoryItems.isEmpty)
-        await store.send(.setErrorMessage("")) {
-            $0.errorMessage = ""
-        }
         offline.withLock { $0 = false }
         await store.send(.loadCategory(false))
         await store.receive(\.populateCategory)
@@ -59,7 +59,7 @@ final class CategoryFeatureTests: LANreaderTestCase {
         state.$categoryItems.withLock { $0 = [] }
         defer { state.$categoryItems.withLock { $0 = [] } }
         let store = TestStore(initialState: state) { CategoryFeature() } withDependencies: {
-            $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
+            $0.lanraragiService = makeService()
         }
 
         await store.send(.loadCategory(true)) {
@@ -81,7 +81,7 @@ final class CategoryFeatureTests: LANreaderTestCase {
         state.$categoryItems.withLock { $0 = [] }
         defer { state.$categoryItems.withLock { $0 = [] } }
         let store = TestStore(initialState: state) { ArchiveListFeature() } withDependencies: {
-            $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
+            $0.lanraragiService = makeService()
         }
 
         await store.send(.loadCategory)
@@ -102,7 +102,7 @@ final class CategoryFeatureTests: LANreaderTestCase {
         state.$categoryItems.withLock { $0 = [] }
         defer { state.$categoryItems.withLock { $0 = [] } }
         let store = TestStore(initialState: state) { ArchiveDetailsFeature() } withDependencies: {
-            $0.lanraragiService = LANraragiService(backgroundSessionConfiguration: .ephemeral)
+            $0.lanraragiService = makeService()
         }
 
         await store.send(.loadCategory)

@@ -1,16 +1,32 @@
 import SwiftUI
 import ComposableArchitecture
+import Logging
 
 @Reducer public struct CacheFeature: Sendable {
+    private let logger = Logger(label: "CacheFeature")
+
+    public struct DownloadState: Equatable, Sendable {
+        public enum Phase: Equatable, Sendable {
+            case downloading
+            case failed
+            case retrying
+        }
+
+        var current: Int
+        let total: Int
+        var phase: Phase = .downloading
+    }
+
     @ObservableState
     public struct State: Equatable {
         var archives: IdentifiedArrayOf<GridFeature.State> = []
-        var downloading: [String: PageProgress] = [:]
-        var failedDownloads: Set<String> = []
-        var retryingDownloads: Set<String> = []
-        var errorMessage: String = ""
+        var downloads: [String: DownloadState] = [:]
         var isSelecting = false
         var selected: Set<String> = []
+
+        var pollableDownloads: [String: DownloadState] {
+            downloads.filter { $0.value.phase == .downloading }
+        }
     }
 
     public enum Action: Equatable {
@@ -23,10 +39,11 @@ import ComposableArchitecture
         case retryCacheFinished(String)
         case retryCacheFailed(String, String)
         case removeCache(String)
+        case removeCacheSucceeded(String)
+        case removeCacheFailed(String)
         case toggleSelectionMode
         case toggleSelection(String)
         case removeSelected
-        case setErrorMessage(String)
         case openReader(archiveId: String, fromStart: Bool)
     }
 
@@ -38,7 +55,9 @@ import ComposableArchitecture
     @Dependency(\.appDatabase) var database
     @Dependency(\.continuousClock) var clock
     @Dependency(\.lanraragiService) var service
+    @Dependency(\.cacheDownloadService) var cacheDownloadService
     @Dependency(\.imageService) var imageService
+    @Dependency(\.notificationBanner) var notificationBanner
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
@@ -55,20 +74,33 @@ import ComposableArchitecture
                 return .none
             case .removeSelected:
                 let selected = state.selected.sorted()
-                return .run { send in
-                    for id in selected {
-                        await send(.removeCache(id))
-                    }
-                }
+                return .merge(
+                    selected.map { .cancel(id: CancelID.retry($0)) } + [
+                        .run { send in
+                            for id in selected {
+                                await removeCache(id: id, send: send)
+                            }
+                        }
+                    ]
+                )
             case .load:
                 guard let allCaches = try? database.readAllCached() else {
                     return .cancel(id: CancelID.progressPolling)
                 }
-                var downloading: [String: PageProgress] = [:]
+                let previousRetrying = state.downloads.filter { $0.value.phase == .retrying }
+                var downloads: [String: DownloadState] = [:]
                 var gridStates: [GridFeature.State] = []
                 for cache in allCaches {
                     if !cache.cached {
-                        downloading[cache.id] = PageProgress(current: 0, total: cache.totalPages)
+                        if let existing = previousRetrying[cache.id] {
+                            downloads[cache.id] = DownloadState(
+                                current: min(existing.current, cache.totalPages),
+                                total: cache.totalPages,
+                                phase: .retrying
+                            )
+                        } else {
+                            downloads[cache.id] = DownloadState(current: 0, total: cache.totalPages)
+                        }
                     }
                     gridStates.append(
                         GridFeature.State(
@@ -77,72 +109,76 @@ import ComposableArchitecture
                         )
                     )
                 }
+                let staleRetryIDs = Set(previousRetrying.keys).subtracting(downloads.keys)
                 state.archives = IdentifiedArray(uniqueElements: gridStates)
                 state.selected.formIntersection(state.archives.ids)
-                state.downloading = downloading
-                state.failedDownloads = []
-                return progressPollingEffect(downloading.filter { !state.retryingDownloads.contains($0.key) })
+                state.downloads = downloads
+                let pollingEffect = progressPollingEffect(state.pollableDownloads)
+                guard !staleRetryIDs.isEmpty else {
+                    return pollingEffect
+                }
+                return .merge(
+                    staleRetryIDs.sorted().map { .cancel(id: CancelID.retry($0)) } + [pollingEffect]
+                )
             case let .removeItemFromDownloading(id):
-                state.downloading.removeValue(forKey: id)
-                state.failedDownloads.remove(id)
-                state.retryingDownloads.remove(id)
+                state.downloads.removeValue(forKey: id)
                 return .none
             case let .updateProgressInDownloading(id, progress):
-                state.downloading[id]?.current = progress
+                state.downloads[id]?.current = progress
                 return .none
             case let .cacheDownloadFailed(id):
-                guard state.downloading[id] != nil else { return .none }
-                state.failedDownloads.insert(id)
+                guard state.downloads[id]?.phase == .downloading else { return .none }
+                state.downloads[id]?.phase = .failed
                 return .none
             case let .retryCache(id):
-                guard state.failedDownloads.contains(id), !state.retryingDownloads.contains(id) else {
+                guard state.downloads[id]?.phase == .failed else {
                     return .none
                 }
-                state.failedDownloads.remove(id)
-                state.retryingDownloads.insert(id)
+                state.downloads[id]?.phase = .retrying
                 return .run { send in
-                    let extraction = try await service.extractArchiveForReading(id: id)
+                    let extraction = try await ArchiveExtraction.extractForReading(id: id, using: service)
                     guard !extraction.pages.isEmpty else {
                         await send(.retryCacheFailed(id, String(localized: "error.page.empty")))
                         return
                     }
-                    try await service.cachePages(archiveId: id, pages: extraction.pages)
+                    guard try database.existCache(id) else {
+                        return
+                    }
+                    try await cacheDownloadService.cachePages(archiveId: id, pages: extraction.pages)
                     await send(.retryCacheFinished(id))
                 } catch: { error, send in
                     await send(.retryCacheFailed(id, error.localizedDescription))
                 }
                 .cancellable(id: CancelID.retry(id), cancelInFlight: true)
             case let .retryCacheFinished(id):
-                state.retryingDownloads.remove(id)
-                state.failedDownloads.remove(id)
-                return progressPollingEffect(state.downloading.filter {
-                    !state.failedDownloads.contains($0.key) && !state.retryingDownloads.contains($0.key)
-                })
+                guard state.downloads[id]?.phase == .retrying else { return .none }
+                state.downloads[id]?.phase = .downloading
+                return progressPollingEffect(state.pollableDownloads)
             case let .retryCacheFailed(id, message):
-                state.retryingDownloads.remove(id)
-                state.failedDownloads.insert(id)
-                state.errorMessage = message
-                return .none
-            case let .removeCache(id):
-                let deleted = try? database.deleteCache(id)
-                if deleted != true {
-                    let errorMessage = String(localized: "archive.cache.remove.failed")
-                    return .send(.setErrorMessage(errorMessage))
+                guard state.downloads[id]?.phase == .retrying else { return .none }
+                state.downloads[id]?.phase = .failed
+                return .run { _ in
+                    await notificationBanner.showError(message)
                 }
-                state.archives.remove(id: id)
-                state.selected.remove(id)
-                state.downloading.removeValue(forKey: id)
-                state.failedDownloads.remove(id)
-                state.retryingDownloads.remove(id)
+            case let .removeCache(id):
                 return .merge(
                     .cancel(id: CancelID.retry(id)),
-                    .run { _ in await service.removeCachedPages(archiveId: id) },
-                    progressPollingEffect(state.downloading.filter {
-                        !state.failedDownloads.contains($0.key) && !state.retryingDownloads.contains($0.key)
-                    })
+                    .run { send in
+                        await removeCache(id: id, send: send)
+                    }
                 )
-            case let .setErrorMessage(message):
-                state.errorMessage = message
+            case let .removeCacheSucceeded(id):
+                state.archives.remove(id: id)
+                state.selected.remove(id)
+                state.downloads.removeValue(forKey: id)
+                return .merge(
+                    .cancel(id: CancelID.retry(id)),
+                    progressPollingEffect(state.pollableDownloads)
+                )
+            case let .removeCacheFailed(id):
+                if state.downloads[id]?.phase == .retrying {
+                    state.downloads[id]?.phase = .failed
+                }
                 return .none
             default:
                 return .none
@@ -153,38 +189,24 @@ import ComposableArchitecture
         }
     }
 
-    private func progressPollingEffect(_ downloading: [String: PageProgress]) -> Effect<Action> {
-        guard !downloading.isEmpty else {
+    private func progressPollingEffect(_ downloads: [String: DownloadState]) -> Effect<Action> {
+        guard !downloads.isEmpty else {
             return .cancel(id: CancelID.progressPolling)
         }
         return .run { send in
-            var inProgress = downloading
+            var inProgress = downloads
             while !inProgress.isEmpty {
-                let activeIDs = await service.activeCacheDownloadIDs()
-                for (id, progress) in inProgress {
-                    let cacheFolder = LANraragiService.cachePath!
-                        .appendingPathComponent(id, conformingTo: .folder)
-                    let downloadedPages = imageService.storedPageNumbers(
-                        folderUrl: cacheFolder, totalPages: progress.total
-                    ).count
-                    if downloadedPages == progress.total && progress.total > 0 {
-                        do {
-                            _ = try database.updateCached(id)
-                            await send(.removeItemFromDownloading(id))
-                        } catch {
-                            await send(.cacheDownloadFailed(id))
-                            await send(.setErrorMessage(error.localizedDescription))
-                        }
+                let activeIDs = await cacheDownloadService.activeCacheDownloadIDs()
+                for (id, download) in inProgress {
+                    if let updated = try await pollDownload(
+                        id: id,
+                        download: download,
+                        isActive: activeIDs.contains(id),
+                        send: send
+                    ) {
+                        inProgress[id] = updated
+                    } else {
                         inProgress.removeValue(forKey: id)
-                        continue
-                    }
-                    if downloadedPages != progress.current {
-                        inProgress[id]?.current = downloadedPages
-                        await send(.updateProgressInDownloading(id, downloadedPages))
-                    }
-                    if !activeIDs.contains(id) {
-                        inProgress.removeValue(forKey: id)
-                        await send(.cacheDownloadFailed(id))
                     }
                 }
                 guard !inProgress.isEmpty else {
@@ -194,6 +216,87 @@ import ComposableArchitecture
             }
         }
         .cancellable(id: CancelID.progressPolling, cancelInFlight: true)
+    }
+
+    private func pollDownload(
+        id: String,
+        download: DownloadState,
+        isActive: Bool,
+        send: Send<Action>
+    ) async throws -> DownloadState? {
+        let cacheFolder = PageStorage.cachePath!
+            .appendingPathComponent(id, conformingTo: .folder)
+        let downloadedPages = imageService.storedPageNumbers(
+            folderUrl: cacheFolder, totalPages: download.total
+        ).count
+        if !isActive {
+            try await finalizeSettledDownload(
+                id: id,
+                download: download,
+                cacheFolder: cacheFolder,
+                downloadedPages: downloadedPages,
+                send: send
+            )
+            return nil
+        }
+
+        // Cap active progress below total so retrying over a corrupt file does not jump to N/N before settling.
+        let activeProgress = min(downloadedPages, max(download.total - 1, 0))
+        var updated = download
+        if activeProgress != download.current {
+            updated.current = activeProgress
+            await send(.updateProgressInDownloading(id, activeProgress))
+        }
+        return updated
+    }
+
+    private func finalizeSettledDownload(
+        id: String,
+        download: DownloadState,
+        cacheFolder: URL,
+        downloadedPages: Int,
+        send: Send<Action>
+    ) async throws {
+        var resolvedPages = downloadedPages
+        if downloadedPages == download.total && download.total > 0 {
+            resolvedPages = imageService.validStoredPageNumbers(
+                folderUrl: cacheFolder, totalPages: download.total
+            ).count
+            try Task.checkCancellation()
+            if resolvedPages == download.total {
+                do {
+                    _ = try database.updateCached(id)
+                    await send(.removeItemFromDownloading(id))
+                } catch {
+                    await send(.cacheDownloadFailed(id))
+                    await notificationBanner.showError(error.localizedDescription)
+                }
+                return
+            }
+        }
+        if resolvedPages != download.current {
+            await send(.updateProgressInDownloading(id, resolvedPages))
+        }
+        await send(.cacheDownloadFailed(id))
+    }
+
+    private func removeCache(id: String, send: Send<Action>) async {
+        do {
+            let deleted = try await cacheDownloadService.removeCachedArchive(
+                archiveId: id,
+                database: database
+            )
+            guard deleted else {
+                await send(.removeCacheFailed(id))
+                await notificationBanner.showError(String(localized: "archive.cache.remove.failed"))
+                return
+            }
+            await send(.removeCacheSucceeded(id))
+        } catch {
+            logger.error("failed to remove archive cache, id=\(id) \(error)")
+            await send(.removeCacheFailed(id))
+            await notificationBanner.showError(error.localizedDescription)
+        }
     }
 }
 
@@ -211,21 +314,11 @@ struct CacheView: View {
                     store.scope(\.archives, action: \.grid),
                     id: \.state.id
                 ) { gridStore in
-                    let inProgress = store.downloading[gridStore.id] != nil
+                    let inProgress = store.downloads[gridStore.id] != nil
                     grid(gridStore: gridStore, inProgress: inProgress)
                 }
             }
             .padding(.horizontal)
-        }
-        .onChange(of: store.errorMessage) {
-            if !store.errorMessage.isEmpty {
-                showNotificationBanner(
-                    title: String(localized: "error"),
-                    subtitle: store.errorMessage,
-                    style: .danger
-                )
-                store.send(.setErrorMessage(""))
-            }
         }
     }
 
@@ -293,17 +386,20 @@ struct CacheView: View {
     }
     @ViewBuilder
     private func downloadProgress(id: String) -> some View {
-        if let progress = store.downloading[id] {
+        if let download = store.downloads[id] {
             VStack(spacing: 8) {
-                ProgressView(value: progress.total > 0 ? Double(progress.current) / Double(progress.total) : 0) {
+                ProgressView(value: download.total > 0 ? Double(download.current) / Double(download.total) : 0) {
                     EmptyView()
                 } currentValueLabel: {
-                    Text(String(format: "%d / %d", progress.current, progress.total))
+                    Text(String(format: "%d / %d", download.current, download.total))
                         .fontWeight(.bold)
                         .font(.caption)
                 }
                 .tint(.white)
-                if store.failedDownloads.contains(id) {
+                switch download.phase {
+                case .downloading:
+                    EmptyView()
+                case .failed:
                     Text("archive.cache.download.failed")
                         .font(.caption)
                     Button("settings.host.upload.retry") {
@@ -311,7 +407,7 @@ struct CacheView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(store.isSelecting)
-                } else if store.retryingDownloads.contains(id) {
+                case .retrying:
                     Text("archive.cache.retrying")
                         .font(.caption)
                 }
@@ -320,9 +416,4 @@ struct CacheView: View {
         }
     }
 
-}
-
-struct PageProgress: Equatable {
-    var current: Int
-    let total: Int
 }

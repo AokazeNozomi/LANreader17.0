@@ -7,6 +7,12 @@ import SwiftUI
 @Reducer public struct ArchiveListFeature: Sendable {
     let logger = Logger(label: "ArchiveListFeature")
 
+    public struct BatchCacheProgress: Equatable, Sendable {
+        var pendingArchiveIds: Set<String>
+        var hadSuccess = false
+        var errors: Set<String> = []
+    }
+
     @ObservableState
     public struct State: Equatable, Sendable {
         @SharedReader(.appStorage(SettingsKey.lanraragiUrl)) var lanraragiUrl = ""
@@ -28,12 +34,8 @@ import SwiftUI
         var loading: Bool = false
         var batchActionInProgress = false
         var total: Int = 0
-        var errorMessage = ""
-        var successMessage = ""
         var cachingArchiveIds: Set<String> = []
-        var batchCachingArchiveIds: Set<String> = []
-        var batchCacheHadSuccess = false
-        var batchCacheErrors: Set<String> = []
+        var batchCacheProgress: BatchCacheProgress?
         var preserveSelectionOnNextPopulate = false
         var currentTab: TabName
 
@@ -67,8 +69,8 @@ import SwiftUI
         case toggleSelectionMode
         case cacheArchiveFinished(String)
         case cacheArchiveFailed(String, String)
-        case setErrorMessage(String)
-        case setSuccessMessage(String)
+        case loadArchivesFailed
+        case nestedTankoubonRejected
         case addSelect(String)
         case removeSelect(String)
         case refreshDisplayArchives
@@ -86,7 +88,9 @@ import SwiftUI
     }
 
     @Dependency(\.lanraragiService) var service
+    @Dependency(\.cacheDownloadService) var cacheDownloadService
     @Dependency(\.appDatabase) var database
+    @Dependency(\.notificationBanner) var notificationBanner
 
     public var body: some ReducerOf<Self> {
         Reduce { state, action in
@@ -139,25 +143,21 @@ import SwiftUI
                 return cacheArchive(state: &state, id: id)
             case let .cacheArchiveFinished(id):
                 state.cachingArchiveIds.remove(id)
-                finishCaching(state: &state, id: id, succeeded: true)
-                return .none
+                return finishCaching(state: &state, id: id, succeeded: true)
             case let .cacheArchiveFailed(id, message):
                 state.cachingArchiveIds.remove(id)
-                finishCaching(state: &state, id: id, succeeded: false, error: message)
-                return .none
-            case let .setErrorMessage(message):
-                guard !message.isEmpty else {
-                    state.errorMessage = ""
-                    return .none
-                }
+                return finishCaching(state: &state, id: id, succeeded: false, error: message)
+            case .loadArchivesFailed:
                 state.loading = false
                 state.pendingPage = nil
                 state.preserveSelectionOnNextPopulate = false
-                state.errorMessage = message
                 return .none
-            case let .setSuccessMessage(message):
-                state.successMessage = message
-                return .none
+            case .nestedTankoubonRejected:
+                return .run { _ in
+                    await notificationBanner.showError(
+                        String(localized: "archive.selected.tankoubon.nested.error")
+                    )
+                }
             case .grid:
                 return .none
             case let .addSelect(id):
@@ -329,13 +329,11 @@ private extension ArchiveListFeature {
 
     func handleLoadCategory() -> EffectOf<Self> {
         .run { send in
-            let categories = try await service.retrieveCategories().value
-            let items = categories.map { $0.toCategoryItem() }
-                .sorted { $0.pinned == "1" && $1.pinned != "1" }
+            let items = try await service.retrieveCategoryItems()
             await send(.populateCategory(items))
-        } catch: { error, send in
+        } catch: { error, _ in
             logger.error("failed to load category. \(error)")
-            await send(.setErrorMessage(error.localizedDescription))
+            await notificationBanner.showError(error.localizedDescription)
         }
     }
 
@@ -406,7 +404,7 @@ extension ArchiveListFeature {
         guard Date().timeIntervalSince1970 - state.lastTagRefresh > 86400 else { return .none }
         return .run(priority: .utility) { send in
             do {
-                let response = try await service.databaseStats().value
+                let response = try await service.databaseStats()
                 let usesServerExcludedNamespaces = await service.useNewAPI
                 let filtered = usesServerExcludedNamespaces
                     ? response
@@ -432,30 +430,29 @@ extension ArchiveListFeature {
         append: Bool,
         cancellationID: UUID
     ) -> EffectOf<ArchiveListFeature> {
-        return .run { send in
-            do {
-                if sort.by == SearchSort.random.rawValue {
-                    let response = try await service.randomArchives(
-                        category: searchFilter.category,
-                        filter: searchFilter.filter
-                    ).value
-                    let archives = response.data.map { $0.toArchiveItem() }
-                    await send(.populateArchives(archives, 100, false))
-                } else {
-                    let response = try await service.searchArchive(
-                        category: searchFilter.category,
-                        filter: searchFilter.filter,
-                        start: start,
-                        sortby: sort.by,
-                        order: sort.order
-                    )
-                    let archives = response.data.map { $0.toArchiveItem() }
-                    await send(.populateArchives(archives, response.recordsFiltered, append))
-                }
-            } catch {
-                logger.error("failed to load archives. \(error)")
-                await send(.setErrorMessage(error.localizedDescription))
+        .run { send in
+            if sort.by == SearchSort.random.rawValue {
+                let response = try await service.randomArchives(
+                    category: searchFilter.category,
+                    filter: searchFilter.filter
+                )
+                let archives = response.data.map { $0.toArchiveItem() }
+                await send(.populateArchives(archives, 100, false))
+            } else {
+                let response = try await service.searchArchive(
+                    category: searchFilter.category,
+                    filter: searchFilter.filter,
+                    start: start,
+                    sortby: sort.by,
+                    order: sort.order
+                )
+                let archives = response.data.map { $0.toArchiveItem() }
+                await send(.populateArchives(archives, response.recordsFiltered, append))
             }
+        } catch: { error, send in
+            logger.error("failed to load archives. \(error)")
+            await send(.loadArchivesFailed)
+            await notificationBanner.showError(error.localizedDescription)
         }
         .cancellable(id: cancellationID, cancelInFlight: true)
     }
@@ -505,8 +502,12 @@ extension ArchiveListFeature.State {
         paginationActive && pageCount > 1
     }
 
+    var canAppendMoreArchives: Bool {
+        !paginationActive && searchSort != SearchSort.random.rawValue
+            && selectMode != .active && !loading && archives.count < total
+    }
+
     var canAppendHiddenArchives: Bool {
-        hideRead && !paginationActive && searchSort != SearchSort.random.rawValue
-            && selectMode != .active && archives.count < total
+        hideRead && canAppendMoreArchives
     }
 }
